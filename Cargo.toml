@@ -1,0 +1,22 @@
+[package]
+name = "heating-transmitter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "heating-transmitter"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+esp-hal = { version = "1.3.0", features = ["esp32"] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32"] }
+esp-println = { version = "0.18.0", default-features = false, features = ["esp32", "uart", "critical-section"] }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+opt-level = "s"

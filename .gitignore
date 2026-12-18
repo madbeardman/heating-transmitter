@@ -3,3 +3,13 @@
 .env
 .env.*
 SYSTEM.md
+/wifi.local/
+
+# Build images and local flash dumps
+*.bin
+*.elf
+*.uf2
+*.hex
+
+# Generated Wi-Fi configuration when using a custom Cargo target directory
+wifi_credentials.rs

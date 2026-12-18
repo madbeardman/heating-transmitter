@@ -1,0 +1,481 @@
+//! Integrated ILI9342C and startup diagnostics for the M5Stack Basic v2.7.
+
+use core::{
+    fmt::Write,
+    net::Ipv4Addr,
+    str,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use embassy_time::Timer;
+
+use embedded_graphics::{
+    mono_font::{MonoTextStyle, MonoTextStyleBuilder, ascii::FONT_10X20},
+    pixelcolor::Rgb565,
+    prelude::*,
+    primitives::{PrimitiveStyle, Rectangle},
+    text::{Baseline, Text},
+};
+use embedded_hal::delay::DelayNs;
+use embedded_hal_bus::spi::ExclusiveDevice;
+use esp_hal::{
+    clock::cpu_clock,
+    gpio::{Level, Output, OutputConfig},
+    peripherals::{
+        GPIO4, GPIO14, GPIO18, GPIO19, GPIO23, GPIO27, GPIO32, GPIO33, GPIO37, GPIO38, GPIO39,
+        Peripherals, SPI3,
+    },
+    spi::{
+        Mode,
+        master::{Config, Spi},
+    },
+    time::{Instant, Rate},
+};
+use esp_println::println;
+use heapless::String;
+use mipidsi::{
+    Builder,
+    interface::SpiInterface,
+    models::ILI9342CRgb565,
+    options::{ColorInversion, ColorOrder, Orientation},
+};
+
+use crate::{
+    buttons::Buttons,
+    uptime::clock_digits,
+    wifi::{self, Snapshot, Status},
+};
+
+const BG: Rgb565 = Rgb565::new(2, 5, 4);
+const PANEL: Rgb565 = Rgb565::new(3, 8, 7);
+const TEXT: Rgb565 = Rgb565::new(29, 59, 31);
+const MUTED: Rgb565 = Rgb565::new(21, 44, 24);
+const READY: Rgb565 = Rgb565::new(11, 54, 19);
+const CLOCK_AT: Point = Point::new(214, 189);
+const WIFI_AT: Point = Point::new(146, 102);
+const IP_AT: Point = Point::new(146, 142);
+const RSSI_AT: Point = Point::new(146, 162);
+const RSSI_REFRESH_MS: u64 = 5_000;
+static BACKLIGHT_ON: AtomicBool = AtomicBool::new(false);
+
+pub fn backlight_on() -> bool {
+    BACKLIGHT_ON.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Dashboard,
+    Hardware,
+}
+
+impl Page {
+    fn next(self) -> Self {
+        match self {
+            Self::Dashboard => Self::Hardware,
+            Self::Hardware => Self::Dashboard,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Hardware => "Hardware information",
+        }
+    }
+}
+
+pub struct DisplayPins {
+    gpio32: GPIO32<'static>,
+    gpio14: GPIO14<'static>,
+    gpio4: GPIO4<'static>,
+    gpio27: GPIO27<'static>,
+    gpio33: GPIO33<'static>,
+    spi3: SPI3<'static>,
+    gpio18: GPIO18<'static>,
+    gpio23: GPIO23<'static>,
+    gpio19: GPIO19<'static>,
+    gpio39: GPIO39<'static>,
+    gpio38: GPIO38<'static>,
+    gpio37: GPIO37<'static>,
+}
+
+impl DisplayPins {
+    pub fn take_from(
+        peripherals: Peripherals,
+    ) -> (
+        Self,
+        esp_hal::peripherals::TIMG0<'static>,
+        esp_hal::peripherals::WIFI<'static>,
+    ) {
+        let pins = Self {
+            gpio32: peripherals.GPIO32,
+            gpio14: peripherals.GPIO14,
+            gpio4: peripherals.GPIO4,
+            gpio27: peripherals.GPIO27,
+            gpio33: peripherals.GPIO33,
+            spi3: peripherals.SPI3,
+            gpio18: peripherals.GPIO18,
+            gpio23: peripherals.GPIO23,
+            gpio19: peripherals.GPIO19,
+            gpio39: peripherals.GPIO39,
+            gpio38: peripherals.GPIO38,
+            gpio37: peripherals.GPIO37,
+        };
+        (pins, peripherals.TIMG0, peripherals.WIFI)
+    }
+}
+
+pub async fn run(pins: DisplayPins) {
+    println!("Display: initialising ILI9342C (320x240, SPI mode 0 at 10 MHz)");
+    let mut backlight = Output::new(pins.gpio32, Level::Low, OutputConfig::default());
+    let lcd_cs = Output::new(pins.gpio14, Level::High, OutputConfig::default());
+    // The microSD reader shares these signals even when its driver is absent.
+    let _sd_cs = Output::new(pins.gpio4, Level::High, OutputConfig::default());
+    let dc = Output::new(pins.gpio27, Level::Low, OutputConfig::default());
+    let reset = Output::new(pins.gpio33, Level::High, OutputConfig::default());
+    let spi = match Spi::new(
+        pins.spi3,
+        Config::default()
+            .with_frequency(Rate::from_mhz(10))
+            .with_mode(Mode::_0),
+    ) {
+        Ok(spi) => spi
+            .with_sck(pins.gpio18)
+            .with_mosi(pins.gpio23)
+            .with_miso(pins.gpio19),
+        Err(error) => {
+            println!("Display: SPI setup failed: {:?}", error);
+            return;
+        }
+    };
+
+    let mut delay = DisplayDelay;
+    let device = match ExclusiveDevice::new(spi, lcd_cs, DisplayDelay) {
+        Ok(device) => device,
+        Err(error) => {
+            println!("Display: chip-select setup failed: {:?}", error);
+            return;
+        }
+    };
+    let mut buffer = [0; 512];
+    let interface = SpiInterface::new(device, dc, &mut buffer);
+    let mut screen = match Builder::new(ILI9342CRgb565, interface)
+        .orientation(Orientation::new())
+        .color_order(ColorOrder::Bgr)
+        .invert_colors(ColorInversion::Inverted)
+        .reset_pin(reset)
+        .init(&mut delay)
+    {
+        Ok(screen) => screen,
+        Err(error) => {
+            println!("Display: panel setup failed: {:?}", error);
+            return;
+        }
+    };
+
+    let mut buttons = Buttons::new(
+        pins.gpio39,
+        pins.gpio38,
+        pins.gpio37,
+        Instant::now().duration_since_epoch().as_millis(),
+    );
+    let mut page = Page::Dashboard;
+    let mut drawn_page = page;
+    let mut last_second = uptime_seconds();
+    let mut drawn_wifi = wifi::snapshot();
+    let mut last_rssi_draw_ms = 0;
+    if let Err(error) =
+        draw_frame(&mut screen, last_second).and_then(|()| draw_page(&mut screen, page, drawn_wifi))
+    {
+        println!("Display: initial draw failed: {:?}", error);
+        return;
+    }
+    backlight.set_high();
+    BACKLIGHT_ON.store(true, Ordering::Relaxed);
+    println!("Display: initialised, diagnostic screen drawn, backlight enabled");
+
+    let mut backlight_on = true;
+    loop {
+        Timer::after_millis(5).await;
+        let elapsed = Instant::now().duration_since_epoch();
+        let now_ms = elapsed.as_millis();
+        let presses = buttons.poll(now_ms);
+        let seconds = elapsed.as_secs();
+
+        if presses.a {
+            backlight_on = !backlight_on;
+            if !backlight_on {
+                backlight.set_low();
+                BACKLIGHT_ON.store(false, Ordering::Relaxed);
+            }
+            println!(
+                "Button A: backlight {}",
+                if backlight_on { "on" } else { "off" }
+            );
+        }
+        if presses.c {
+            println!("Button C: reserved press");
+        }
+        if presses.b {
+            page = page.next();
+            println!("Button B: {}", page.name());
+        }
+        if !backlight_on {
+            continue;
+        }
+
+        let wifi = wifi::snapshot();
+        if page != drawn_page {
+            if let Err(error) = draw_page(&mut screen, page, wifi) {
+                println!("Display: page draw failed: {:?}", error);
+                return;
+            }
+            drawn_page = page;
+            drawn_wifi = wifi;
+            last_rssi_draw_ms = now_ms;
+        } else {
+            let result = match page {
+                Page::Dashboard if drawn_wifi.status != wifi.status => {
+                    drawn_wifi.status = wifi.status;
+                    draw_wifi_status(&mut screen, wifi.status)
+                }
+                Page::Hardware => {
+                    let update_ip = drawn_wifi.ip != wifi.ip;
+                    let update_rssi = drawn_wifi.rssi != wifi.rssi
+                        && (presses.a || now_ms - last_rssi_draw_ms >= RSSI_REFRESH_MS);
+                    let result = if update_ip {
+                        drawn_wifi.ip = wifi.ip;
+                        draw_ip(&mut screen, wifi.ip)
+                    } else {
+                        Ok(())
+                    };
+                    result.and_then(|()| {
+                        if update_rssi {
+                            drawn_wifi.rssi = wifi.rssi;
+                            last_rssi_draw_ms = now_ms;
+                            draw_rssi(&mut screen, wifi.rssi)?;
+                        }
+                        Ok(())
+                    })
+                }
+                Page::Dashboard => Ok(()),
+            };
+            if let Err(error) = result {
+                println!("Display: network field update failed: {:?}", error);
+                return;
+            }
+        }
+        if seconds != last_second {
+            if let Err(error) = draw_uptime(&mut screen, seconds) {
+                println!("Display: uptime update failed: {:?}", error);
+                return;
+            }
+            last_second = seconds;
+        }
+        if presses.a {
+            backlight.set_high();
+            BACKLIGHT_ON.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+struct DisplayDelay;
+
+impl DelayNs for DisplayDelay {
+    fn delay_ns(&mut self, nanos: u32) {
+        if nanos == 0 {
+            return;
+        }
+        let start = Instant::now();
+        // Round up and allow one tick for the timer's discrete sampling.
+        let micros = u64::from(nanos).div_ceil(1_000) + 1;
+        while start.elapsed().as_micros() < micros {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn uptime_seconds() -> u64 {
+    Instant::now().duration_since_epoch().as_secs()
+}
+
+// Draw the shared chrome once. Page changes replace only the body and page labels.
+fn draw_frame<D: DrawTarget<Color = Rgb565>>(screen: &mut D, seconds: u64) -> Result<(), D::Error> {
+    screen.clear(BG)?;
+    Rectangle::new(Point::zero(), Size::new(320, 60))
+        .into_styled(PrimitiveStyle::with_fill(PANEL))
+        .draw(screen)?;
+    label(
+        screen,
+        concat!("Firmware v", env!("CARGO_PKG_VERSION")),
+        16,
+        33,
+        MUTED,
+    )?;
+    Rectangle::new(Point::new(0, 182), Size::new(320, 36))
+        .into_styled(PrimitiveStyle::with_fill(PANEL))
+        .draw(screen)?;
+    label(screen, "Uptime", 16, 189, MUTED)?;
+    draw_uptime(screen, seconds)?;
+    label(screen, "A: Light", 8, 220, TEXT)?;
+    label(screen, "C: Reserved", 202, 220, MUTED)
+}
+
+fn draw_page<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    page: Page,
+    wifi: Snapshot,
+) -> Result<(), D::Error> {
+    let (title, next_label) = match page {
+        Page::Dashboard => ("Heating Transmitter", "B: Info"),
+        Page::Hardware => (page.name(), "B: Home"),
+    };
+    draw_fixed_text::<20, _>(screen, title, Point::new(16, 10), TEXT, PANEL)?;
+    draw_fixed_text::<7, _>(screen, next_label, Point::new(112, 220), TEXT, BG)?;
+
+    match page {
+        Page::Dashboard => draw_dashboard(screen, wifi.status),
+        Page::Hardware => draw_hardware(screen, wifi),
+    }
+}
+
+fn draw_dashboard<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    status: Status,
+) -> Result<(), D::Error> {
+    draw_body_row(screen, "System", "Ready", 62, READY)?;
+    draw_body_row(screen, "Display", "Initialised", 82, READY)?;
+    draw_body_label(screen, "Wi-Fi", WIFI_AT.y)?;
+    draw_wifi_status(screen, status)?;
+    draw_body_row(screen, "RF module", "Not initialised", 122, MUTED)?;
+    draw_fixed_text::<30, _>(screen, "", Point::new(16, IP_AT.y), TEXT, BG)?;
+    draw_fixed_text::<30, _>(screen, "", Point::new(16, RSSI_AT.y), TEXT, BG)
+}
+
+fn draw_wifi_status<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    status: Status,
+) -> Result<(), D::Error> {
+    let color = if status == Status::Connected {
+        READY
+    } else {
+        MUTED
+    };
+    draw_fixed_text::<17, _>(screen, status.label(), WIFI_AT, color, BG)
+}
+
+fn draw_ip<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    ip: Option<Ipv4Addr>,
+) -> Result<(), D::Error> {
+    let mut text = String::<15>::new();
+    if let Some(ip) = ip {
+        write!(text, "{ip}").expect("IPv4 fits in 15 characters");
+    }
+    let value = if text.is_empty() { "-" } else { &text };
+    draw_fixed_text::<17, _>(screen, value, IP_AT, MUTED, BG)
+}
+
+fn draw_rssi<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    rssi: Option<i32>,
+) -> Result<(), D::Error> {
+    let mut text = String::<15>::new();
+    if let Some(rssi) = rssi {
+        write!(text, "{rssi} dBm").expect("RSSI fits in 15 characters");
+    }
+    let value = if text.is_empty() { "-" } else { &text };
+    draw_fixed_text::<17, _>(screen, value, RSSI_AT, MUTED, BG)
+}
+
+fn draw_hardware<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    wifi: Snapshot,
+) -> Result<(), D::Error> {
+    for (text, row) in [
+        ("Board: M5Stack Basic Core v2.7", 62),
+        ("ESP32 Xtensa LX6, dual core", 82),
+        ("16 MB flash | esp-hal", 102),
+    ] {
+        draw_fixed_text::<30, _>(screen, text, Point::new(16, row), TEXT, BG)?;
+    }
+
+    // Query the active HAL clock instead of using the board's rated maximum.
+    let mhz = cpu_clock().as_hz() / 1_000_000;
+    let mut digits = *b"000 MHz";
+    for (i, divisor) in [100, 10, 1].into_iter().enumerate() {
+        digits[i] = b'0' + ((mhz / divisor) % 10) as u8;
+    }
+    let start = if mhz < 10 { 2 } else { usize::from(mhz < 100) };
+    let speed = str::from_utf8(&digits[start..]).expect("clock digits are ASCII");
+    draw_body_row(screen, "Active CPU", speed, 122, MUTED)?;
+    draw_body_label(screen, "IPv4", IP_AT.y)?;
+    draw_body_label(screen, "Wi-Fi signal", RSSI_AT.y)?;
+    draw_ip(screen, wifi.ip)?;
+    draw_rssi(screen, wifi.rssi)
+}
+
+fn draw_body_label<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    title: &str,
+    row: i32,
+) -> Result<(), D::Error> {
+    draw_fixed_text::<13, _>(screen, title, Point::new(16, row), TEXT, BG)
+}
+
+fn draw_body_row<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    title: &str,
+    value: &str,
+    row: i32,
+    color: Rgb565,
+) -> Result<(), D::Error> {
+    draw_body_label(screen, title, row)?;
+    draw_fixed_text::<17, _>(screen, value, Point::new(146, row), color, BG)
+}
+
+fn label<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: Rgb565,
+) -> Result<(), D::Error> {
+    Text::with_baseline(
+        text,
+        Point::new(x, y),
+        MonoTextStyle::new(&FONT_10X20, color),
+        Baseline::Top,
+    )
+    .draw(screen)?;
+    Ok(())
+}
+
+// Draw opaque glyphs, including the trailing spaces, in a single pass.
+fn draw_fixed_text<const WIDTH: usize, D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    text: &str,
+    at: Point,
+    foreground: Rgb565,
+    background: Rgb565,
+) -> Result<(), D::Error> {
+    let mut padded = [b' '; WIDTH];
+    padded[..text.len()].copy_from_slice(text.as_bytes());
+    let text = str::from_utf8(&padded).expect("padding preserves UTF-8");
+    let style = MonoTextStyleBuilder::new()
+        .font(&FONT_10X20)
+        .text_color(foreground)
+        .background_color(background)
+        .build();
+    Text::with_baseline(text, at, style, Baseline::Top).draw(screen)?;
+    Ok(())
+}
+
+fn draw_uptime<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    seconds: u64,
+) -> Result<(), D::Error> {
+    let digits = clock_digits(seconds);
+    let text = str::from_utf8(&digits).expect("clock digits are ASCII");
+    draw_fixed_text::<8, _>(screen, text, CLOCK_AT, TEXT, PANEL)
+}

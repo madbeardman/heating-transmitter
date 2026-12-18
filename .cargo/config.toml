@@ -5,4 +5,4 @@ target = "xtensa-esp32-none-elf"
 rustflags = ["-C", "link-arg=-nostartfiles", "-C", "link-arg=-Tlinkall.x"]
 
 [unstable]
-build-std = ["core"]
+build-std = ["core", "alloc"]

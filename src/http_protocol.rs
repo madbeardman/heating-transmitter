@@ -1,0 +1,313 @@
+//! Bounded HTTP/1.x request parsing and JSON formatting, independent of the transport.
+
+use core::{
+    fmt::{self, Write},
+    net::Ipv4Addr,
+};
+
+pub const REQUEST_LIMIT: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route {
+    Health,
+    Status,
+    Diagnostics,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Failure {
+    BadRequest,
+    NotFound,
+    MethodNotAllowed,
+    TooLarge,
+}
+
+impl Failure {
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::BadRequest => "400 Bad Request",
+            Self::NotFound => "404 Not Found",
+            Self::MethodNotAllowed => "405 Method Not Allowed",
+            Self::TooLarge => "431 Request Header Fields Too Large",
+        }
+    }
+
+    pub fn body(self) -> &'static str {
+        match self {
+            Self::BadRequest => r#"{"error":"bad_request"}"#,
+            Self::NotFound => r#"{"error":"not_found"}"#,
+            Self::MethodNotAllowed => r#"{"error":"method_not_allowed"}"#,
+            Self::TooLarge => r#"{"error":"request_headers_too_large"}"#,
+        }
+    }
+}
+
+pub fn request(bytes: &[u8]) -> Option<Result<Route, Failure>> {
+    if bytes.len() > REQUEST_LIMIT {
+        return Some(Err(Failure::TooLarge));
+    }
+    if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+        return Some(parse_head(&bytes[..end]));
+    }
+    if bytes.len() == REQUEST_LIMIT {
+        return Some(Err(Failure::TooLarge));
+    }
+    None
+}
+
+fn parse_head(bytes: &[u8]) -> Result<Route, Failure> {
+    let head = core::str::from_utf8(bytes).map_err(|_| Failure::BadRequest)?;
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next().ok_or(Failure::BadRequest)?.split(' ');
+    let method = parts
+        .next()
+        .filter(|value| token(value))
+        .ok_or(Failure::BadRequest)?;
+    let target = parts
+        .next()
+        .filter(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && byte != b'#')
+        })
+        .ok_or(Failure::BadRequest)?;
+    let version = parts.next().ok_or(Failure::BadRequest)?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") || parts.next().is_some() {
+        return Err(Failure::BadRequest);
+    }
+
+    let mut host = false;
+    let mut content_length = None;
+    let mut transfer_encoding = false;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or(Failure::BadRequest)?;
+        if !token(name)
+            || !value
+                .bytes()
+                .all(|byte| byte == b'\t' || (b' '..=b'~').contains(&byte))
+        {
+            return Err(Failure::BadRequest);
+        }
+        let value = value.trim_ascii();
+        if name.eq_ignore_ascii_case("host") {
+            if host || value.is_empty() || value.contains([' ', '\t', ',']) {
+                return Err(Failure::BadRequest);
+            }
+            host = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some()
+                || value.is_empty()
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(Failure::BadRequest);
+            }
+            content_length = Some(value.bytes().any(|b| b != b'0'));
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if transfer_encoding || value.is_empty() {
+                return Err(Failure::BadRequest);
+            }
+            transfer_encoding = true;
+        }
+    }
+    if (version == "HTTP/1.1" && !host) || (transfer_encoding && content_length.is_some()) {
+        return Err(Failure::BadRequest);
+    }
+    if method != "GET" {
+        return Err(Failure::MethodNotAllowed);
+    }
+    if !target.starts_with('/') || transfer_encoding || content_length == Some(true) {
+        return Err(Failure::BadRequest);
+    }
+    match target {
+        "/health" => Ok(Route::Health),
+        "/status" => Ok(Route::Status),
+        "/diagnostics" => Ok(Route::Diagnostics),
+        _ => Err(Failure::NotFound),
+    }
+}
+
+fn token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&byte))
+}
+
+pub const HEALTH: &str = r#"{"status":"ok"}"#;
+
+pub fn status_json(out: &mut impl Write, uptime: u64, wifi: &'static str) -> fmt::Result {
+    // The caller supplies one of the firmware's fixed Wi-Fi state names.
+    write!(
+        out,
+        "{{\"device_name\":\"{}\",\"firmware_version\":\"{}\",\"uptime_seconds\":{uptime},\"system_status\":\"ready\",\"wifi_status\":\"{wifi}\",\"rf_module_status\":\"not_initialised\"}}",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+#[derive(Default)]
+pub struct Diagnostics {
+    pub ip: Option<Ipv4Addr>,
+    pub rssi: Option<i32>,
+    pub heap: Option<Heap>,
+    pub reconnections: u32,
+    pub backlight_on: bool,
+}
+
+pub struct Heap {
+    pub total: usize,
+    pub used: usize,
+    pub peak: usize,
+}
+
+impl Diagnostics {
+    pub fn json(&self, out: &mut impl Write) -> fmt::Result {
+        write!(
+            out,
+            "{{\"hardware_model\":\"M5Stack Basic Core v2.7\",\"ipv4_address\":"
+        )?;
+        if let Some(ip) = self.ip {
+            write!(out, "\"{ip}\"")?;
+        } else {
+            out.write_str("null")?;
+        }
+        out.write_str(",\"rssi_dbm\":")?;
+        number(out, self.rssi)?;
+        out.write_str(",\"heap_total_bytes\":")?;
+        number(out, self.heap.as_ref().map(|heap| heap.total))?;
+        out.write_str(",\"heap_used_bytes\":")?;
+        number(out, self.heap.as_ref().map(|heap| heap.used))?;
+        out.write_str(",\"heap_free_bytes\":")?;
+        number(out, self.heap.as_ref().map(|heap| heap.total - heap.used))?;
+        out.write_str(",\"heap_peak_used_bytes\":")?;
+        number(out, self.heap.as_ref().map(|heap| heap.peak))?;
+        write!(
+            out,
+            ",\"wifi_reconnection_count\":{},\"display_backlight_on\":{}}}",
+            self.reconnections, self.backlight_on
+        )
+    }
+}
+
+fn number(out: &mut impl Write, value: Option<impl fmt::Display>) -> fmt::Result {
+    match value {
+        Some(value) => write!(out, "{value}"),
+        None => out.write_str("null"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_all_get_endpoints_and_supports_split_reads() {
+        assert_eq!(request(b"GET /heal"), None);
+        for (path, route) in [
+            ("/health", Route::Health),
+            ("/status", Route::Status),
+            ("/diagnostics", Route::Diagnostics),
+        ] {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: device\r\n\r\n");
+            assert_eq!(request(req.as_bytes()), Some(Ok(route)));
+        }
+        assert_eq!(
+            request(b"GET /health HTTP/1.0\r\n\r\n"),
+            Some(Ok(Route::Health))
+        );
+    }
+
+    #[test]
+    fn classifies_missing_routes_and_unsupported_methods() {
+        assert_eq!(
+            request(b"GET /other HTTP/1.0\r\n\r\n"),
+            Some(Err(Failure::NotFound))
+        );
+        assert_eq!(
+            request(b"POST /health HTTP/1.0\r\nContent-Length: 1\r\n\r\nx"),
+            Some(Err(Failure::MethodNotAllowed))
+        );
+        assert_eq!(
+            request(b"OPTIONS * HTTP/1.1\r\nHost: device\r\n\r\n"),
+            Some(Err(Failure::MethodNotAllowed))
+        );
+        assert_eq!(Failure::MethodNotAllowed.status(), "405 Method Not Allowed");
+        assert_eq!(Failure::NotFound.status(), "404 Not Found");
+        assert_eq!(Failure::NotFound.body(), r#"{"error":"not_found"}"#);
+    }
+
+    #[test]
+    fn rejects_malformed_and_body_framed_requests() {
+        for malformed in [
+            "GET /health HTTP/1.1\r\n\r\n",
+            "GET  /health HTTP/1.0\r\n\r\n",
+            "GET /health HTTP/1.0\r\nBad header\r\n\r\n",
+            "GET /health HTTP/1.1\r\nHost: device\r\nHost: device\r\n\r\n",
+            "GET /health HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "GET /health HTTP/1.0\r\nContent-Length: 1\r\n\r\n",
+            "GET /health HTTP/1.0\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            assert_eq!(
+                request(malformed.as_bytes()),
+                Some(Err(Failure::BadRequest))
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_header_limit_including_terminator() {
+        let mut req = b"GET /health HTTP/1.0\r\nX-Test: ".to_vec();
+        req.resize(REQUEST_LIMIT - 4, b'a');
+        req.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(request(&req), Some(Ok(Route::Health)));
+        req.insert(REQUEST_LIMIT - 4, b'a');
+        assert_eq!(request(&req), Some(Err(Failure::TooLarge)));
+        assert_eq!(request(&req[..REQUEST_LIMIT]), Some(Err(Failure::TooLarge)));
+    }
+
+    #[test]
+    fn serializes_health_and_status() {
+        assert_eq!(HEALTH, r#"{"status":"ok"}"#);
+        let mut json = String::new();
+        status_json(&mut json, 42, "reconnecting").unwrap();
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"device_name":""#,
+                env!("CARGO_PKG_NAME"),
+                r#"","firmware_version":""#,
+                env!("CARGO_PKG_VERSION"),
+                r#"","uptime_seconds":42,"system_status":"ready","wifi_status":"reconnecting","rf_module_status":"not_initialised"}"#
+            )
+        );
+    }
+
+    #[test]
+    fn serializes_present_and_unavailable_diagnostics() {
+        let mut json = String::new();
+        Diagnostics::default().json(&mut json).unwrap();
+        assert_eq!(
+            json,
+            r#"{"hardware_model":"M5Stack Basic Core v2.7","ipv4_address":null,"rssi_dbm":null,"heap_total_bytes":null,"heap_used_bytes":null,"heap_free_bytes":null,"heap_peak_used_bytes":null,"wifi_reconnection_count":0,"display_backlight_on":false}"#
+        );
+        json.clear();
+        Diagnostics {
+            ip: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            rssi: Some(-51),
+            heap: Some(Heap {
+                total: 1000,
+                used: 250,
+                peak: 400,
+            }),
+            reconnections: 2,
+            backlight_on: true,
+        }
+        .json(&mut json)
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"hardware_model":"M5Stack Basic Core v2.7","ipv4_address":"192.0.2.1","rssi_dbm":-51,"heap_total_bytes":1000,"heap_used_bytes":250,"heap_free_bytes":750,"heap_peak_used_bytes":400,"wifi_reconnection_count":2,"display_backlight_on":true}"#
+        );
+    }
+}

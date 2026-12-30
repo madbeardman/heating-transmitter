@@ -47,10 +47,20 @@ impl Reading {
         }
     }
 
+    /// LCD only. A full gauge alone does not confirm charge completion.
+    pub fn state_label(self) -> &'static str {
+        if self.status == Status::FullyCharged {
+            self.status.label()
+        } else {
+            self.level_label()
+        }
+    }
+
+    // USB-C is the only external supply in this installation.
     pub fn source_label(self) -> &'static str {
         match self.running_on_battery {
-            Some(true) => "Yes",
-            Some(false) => "No",
+            Some(true) => "Battery",
+            Some(false) => "USB",
             None => "Unknown",
         }
     }
@@ -208,7 +218,7 @@ mod tests {
         let charging = decode(0x37, 0x08, 0, 0x80);
         assert_eq!(charging.status, Status::Charging);
         assert_eq!(charging.running_on_battery, Some(false));
-        assert_eq!(charging.source_label(), "No");
+        assert_eq!(charging.source_label(), "USB");
         let full = decode(0x37, 0x08, 0x08, 0x00);
         assert_eq!(full.status, Status::FullyCharged);
         assert_eq!(full.status.label(), "Fully charged");
@@ -222,7 +232,7 @@ mod tests {
     fn battery_operation_requires_enabled_charger_boost_and_a_valid_gauge() {
         let reading = decode(0x37, 0, 8, 0xc0);
         assert_eq!(reading.status, Status::Discharging);
-        assert_eq!(reading.source_label(), "Yes");
+        assert_eq!(reading.source_label(), "Battery");
         assert_eq!(reading.running_on_battery, Some(true));
         for control in [0x27, 0x17, 0x07] {
             let uncertain = decode(control, 0, 0, 0x80);
@@ -239,7 +249,7 @@ mod tests {
             assert_eq!(reading.status, Status::Unknown);
             assert_eq!(
                 reading.source_label(),
-                if gauge == 0xff { "Unknown" } else { "No" }
+                if gauge == 0xff { "Unknown" } else { "USB" }
             );
         }
         for value in [0, 0xff] {
@@ -277,5 +287,57 @@ mod tests {
             simulate(&[Ok(0x37), Ok(8), Ok(0), Ok(0x80), Ok(0)]),
             Reading::default()
         );
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn full_flag_takes_precedence_over_the_top_band() {
+        assert_eq!(decode(0x37, 8, 8, 0).state_label(), "Fully charged");
+        assert_eq!(decode(0x37, 8, 0, 0).state_label(), "100%");
+        assert_eq!(decode(0x37, 0, 8, 0).state_label(), "100%");
+    }
+
+    #[test]
+    fn valid_bands_remain_visible_even_if_status_is_uncertain() {
+        for (gauge, label) in [(0, "100%"), (0x80, "75%"), (0xc0, "50%"), (0xe0, "25%")] {
+            assert_eq!(decode(0x37, 0, 0, gauge).state_label(), label);
+            assert_eq!(decode(0x27, 0, 0, gauge).state_label(), label);
+        }
+    }
+
+    #[test]
+    fn invalid_or_missing_levels_never_imply_an_empty_pack() {
+        for level in [None, Some(0), Some(10), Some(255)] {
+            assert_eq!(
+                Reading {
+                    level,
+                    ..Reading::default()
+                }
+                .state_label(),
+                "Unknown"
+            );
+        }
+        for gauge in [0xf0, 0xff, 0xa0] {
+            assert_eq!(decode(0x37, 8, 8, gauge).state_label(), "Unknown");
+        }
+    }
+
+    #[test]
+    fn supply_labels_follow_only_the_validated_source() {
+        for (source, expected) in [
+            (Some(false), "USB"),
+            (Some(true), "Battery"),
+            (None, "Unknown"),
+        ] {
+            let reading = Reading {
+                running_on_battery: source,
+                ..Reading::default()
+            };
+            assert_eq!(reading.source_label(), expected);
+        }
     }
 }

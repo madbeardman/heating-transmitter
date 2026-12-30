@@ -1,5 +1,8 @@
 //! Integrated ILI9342C and startup diagnostics for the M5Stack Basic v2.7.
 
+#[path = "display_text.rs"]
+mod display_text;
+
 use core::{
     fmt::Write,
     net::Ipv4Addr,
@@ -25,11 +28,7 @@ use esp_hal::{
         GPIO4, GPIO14, GPIO18, GPIO19, GPIO23, GPIO27, GPIO32, GPIO33, GPIO37, GPIO38, GPIO39,
         Peripherals, SPI3,
     },
-    spi::{
-        Mode,
-        master::{Config, Spi},
-    },
-    time::{Instant, Rate},
+    time::Instant,
 };
 use esp_println::println;
 use heapless::String;
@@ -42,7 +41,8 @@ use mipidsi::{
 
 use crate::{
     battery,
-    buttons::Buttons,
+    buttons::{Buttons, DisplayState, Page},
+    radio,
     uptime::clock_digits,
     wifi::{self, Snapshot, Status},
 };
@@ -54,8 +54,12 @@ const MUTED: Rgb565 = Rgb565::new(21, 44, 24);
 const READY: Rgb565 = Rgb565::new(11, 54, 19);
 const CLOCK_AT: Point = Point::new(214, 189);
 const WIFI_AT: Point = Point::new(146, 102);
-const IP_AT: Point = Point::new(146, 142);
-const RSSI_AT: Point = Point::new(146, 162);
+// One 10 px gap after "Battery state:", then 15 cells through x=315.
+const STATE_Y: i32 = 92;
+const SOURCE_Y: i32 = 112;
+const HARDWARE_VALUE_X: i32 = 166;
+const IP_AT: Point = Point::new(HARDWARE_VALUE_X, 142);
+const RSSI_AT: Point = Point::new(HARDWARE_VALUE_X, 162);
 const RSSI_REFRESH_MS: u64 = 5_000;
 static BACKLIGHT_ON: AtomicBool = AtomicBool::new(false);
 
@@ -63,31 +67,10 @@ pub fn backlight_on() -> bool {
     BACKLIGHT_ON.load(Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Dashboard,
-    Hardware,
-}
-
-impl Page {
-    fn next(self) -> Self {
-        match self {
-            Self::Dashboard => Self::Hardware,
-            Self::Hardware => Self::Dashboard,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Dashboard => "Dashboard",
-            Self::Hardware => "Hardware information",
-        }
-    }
-}
-
 pub struct DisplayPins {
     gpio32: GPIO32<'static>,
     gpio14: GPIO14<'static>,
+    radio: radio::Pins,
     gpio4: GPIO4<'static>,
     gpio27: GPIO27<'static>,
     gpio33: GPIO33<'static>,
@@ -108,10 +91,16 @@ impl DisplayPins {
         esp_hal::peripherals::TIMG0<'static>,
         esp_hal::peripherals::WIFI<'static>,
         battery::BusPins,
+        esp_hal::peripherals::GPIO25<'static>,
     ) {
         let pins = Self {
             gpio32: peripherals.GPIO32,
             gpio14: peripherals.GPIO14,
+            radio: radio::Pins {
+                cs: peripherals.GPIO15,
+                gdo0: peripherals.GPIO13,
+                gdo2: peripherals.GPIO35,
+            },
             gpio4: peripherals.GPIO4,
             gpio27: peripherals.GPIO27,
             gpio33: peripherals.GPIO33,
@@ -124,7 +113,13 @@ impl DisplayPins {
             gpio37: peripherals.GPIO37,
         };
         let power_bus = battery::BusPins(peripherals.I2C0, peripherals.GPIO21, peripherals.GPIO22);
-        (pins, peripherals.TIMG0, peripherals.WIFI, power_bus)
+        (
+            pins,
+            peripherals.TIMG0,
+            peripherals.WIFI,
+            power_bus,
+            peripherals.GPIO25,
+        )
     }
 }
 
@@ -136,20 +131,12 @@ pub async fn run(pins: DisplayPins) {
     let _sd_cs = Output::new(pins.gpio4, Level::High, OutputConfig::default());
     let dc = Output::new(pins.gpio27, Level::Low, OutputConfig::default());
     let reset = Output::new(pins.gpio33, Level::High, OutputConfig::default());
-    let spi = match Spi::new(
-        pins.spi3,
-        Config::default()
-            .with_frequency(Rate::from_mhz(10))
-            .with_mode(Mode::_0),
-    ) {
-        Ok(spi) => spi
-            .with_sck(pins.gpio18)
-            .with_mosi(pins.gpio23)
-            .with_miso(pins.gpio19),
-        Err(error) => {
-            println!("Display: SPI setup failed: {:?}", error);
-            return;
-        }
+    let mut guard = pins.radio.inactive();
+    // SPI3 is borrowed by the probe once, then moved into the LCD for life.
+    let Some(spi) = radio::initialise(&mut guard, pins.spi3, pins.gpio18, pins.gpio23, pins.gpio19)
+    else {
+        println!("Display: SPI unavailable");
+        return;
     };
 
     let mut delay = DisplayDelay;
@@ -182,7 +169,7 @@ pub async fn run(pins: DisplayPins) {
         pins.gpio37,
         Instant::now().duration_since_epoch().as_millis(),
     );
-    let mut page = Page::Dashboard;
+    let page = Page::Dashboard;
     let mut drawn_page = page;
     let mut last_second = uptime_seconds();
     let mut drawn_wifi = wifi::snapshot();
@@ -195,10 +182,10 @@ pub async fn run(pins: DisplayPins) {
         return;
     }
     backlight.set_high();
+    let mut state = DisplayState::startup(Instant::now().duration_since_epoch().as_millis());
     BACKLIGHT_ON.store(true, Ordering::Relaxed);
     println!("Display: initialised, diagnostic screen drawn, backlight enabled");
 
-    let mut backlight_on = true;
     loop {
         Timer::after_millis(5).await;
         let elapsed = Instant::now().duration_since_epoch();
@@ -206,33 +193,39 @@ pub async fn run(pins: DisplayPins) {
         let presses = buttons.poll(now_ms);
         let seconds = elapsed.as_secs();
 
-        if presses.a {
-            backlight_on = !backlight_on;
-            if !backlight_on {
-                backlight.set_low();
-                BACKLIGHT_ON.store(false, Ordering::Relaxed);
-            }
+        let was_lit = state.lit();
+        state.update(now_ms, &presses);
+        let page = state.page;
+        if was_lit && !state.lit() {
+            backlight.set_low();
+            BACKLIGHT_ON.store(false, Ordering::Relaxed);
             println!(
-                "Button A: backlight {}",
-                if backlight_on { "on" } else { "off" }
+                "Backlight off: {}",
+                if presses.a { "button A" } else { "inactivity" }
             );
         }
         if presses.c {
             println!("Button C: reserved press");
         }
         if presses.b {
-            page = page.next();
             println!("Button B: {}", page.name());
         }
-        if !backlight_on {
+        if !state.lit() {
             continue;
         }
 
         let wifi = wifi::snapshot();
-        if page != drawn_page {
-            if let Err(error) = draw_page(&mut screen, page, wifi, &mut drawn_battery) {
+        // Refresh the entire selected page before exposing it, even on a same-page wake.
+        if !was_lit || page != drawn_page {
+            // The two pages use different field widths. Erase gaps as well as glyphs.
+            // Startup already cleared the panel. Header and footer use opaque fixed cells.
+            let body = Rectangle::new(Point::new(0, 60), Size::new(320, 122));
+            if let Err(error) = screen
+                .fill_solid(&body, BG)
+                .and_then(|()| draw_page(&mut screen, page, wifi, &mut drawn_battery))
+            {
                 println!("Display: page draw failed: {:?}", error);
-                return;
+                break;
             }
             drawn_page = page;
             drawn_wifi = wifi;
@@ -246,7 +239,7 @@ pub async fn run(pins: DisplayPins) {
                 Page::Hardware => {
                     let update_ip = drawn_wifi.ip != wifi.ip;
                     let update_rssi = drawn_wifi.rssi != wifi.rssi
-                        && (presses.a || now_ms - last_rssi_draw_ms >= RSSI_REFRESH_MS);
+                        && now_ms - last_rssi_draw_ms >= RSSI_REFRESH_MS;
                     let result = if update_ip {
                         drawn_wifi.ip = wifi.ip;
                         draw_ip(&mut screen, wifi.ip)
@@ -271,20 +264,25 @@ pub async fn run(pins: DisplayPins) {
             };
             if let Err(error) = result {
                 println!("Display: field update failed: {:?}", error);
-                return;
+                break;
             }
         }
         if seconds != last_second {
             if let Err(error) = draw_uptime(&mut screen, seconds) {
                 println!("Display: uptime update failed: {:?}", error);
-                return;
+                break;
             }
             last_second = seconds;
         }
-        if presses.a {
+        if !was_lit {
             backlight.set_high();
             BACKLIGHT_ON.store(true, Ordering::Relaxed);
         }
+    }
+    // A rendering failure stops polling. Do not strand the backlight on.
+    if backlight_on() {
+        backlight.set_low();
+        BACKLIGHT_ON.store(false, Ordering::Relaxed);
     }
 }
 
@@ -331,15 +329,18 @@ fn draw_page<D: DrawTarget<Color = Rgb565>>(
 ) -> Result<(), D::Error> {
     let (title, next_label) = match page {
         Page::Dashboard => ("Heating Transmitter", "B: Info"),
-        Page::Hardware => (page.name(), "B: Home"),
+        Page::Hardware => ("M5 Basic v2.7 16 MB", "B: Home"),
     };
     draw_fixed_text::<20, _>(screen, title, Point::new(16, 10), TEXT, PANEL)?;
+    let mut line = String::<30>::new();
     let (version, subtitle) = match page {
         Page::Dashboard => ("", concat!("Firmware v", env!("CARGO_PKG_VERSION"))),
-        Page::Hardware => (
-            concat!("v", env!("CARGO_PKG_VERSION")),
-            "M5Stack Basic Core v2.7  16 MB",
-        ),
+        Page::Hardware => {
+            radio::snapshot()
+                .hardware_line(&mut line)
+                .expect("radio summary fits");
+            (concat!("v", env!("CARGO_PKG_VERSION")), line.as_str())
+        }
     };
     draw_fixed_text::<8, _>(screen, version, Point::new(216, 10), MUTED, PANEL)?;
     draw_fixed_text::<30, _>(screen, subtitle, Point::new(16, 33), MUTED, PANEL)?;
@@ -363,9 +364,15 @@ fn draw_dashboard<D: DrawTarget<Color = Rgb565>>(
     draw_body_row(screen, "Display", "Initialised", 82, READY)?;
     draw_body_label(screen, "Wi-Fi", WIFI_AT.y)?;
     draw_wifi_status(screen, status)?;
-    draw_body_row(screen, "RF module", "Not initialised", 122, MUTED)?;
-    draw_fixed_text::<30, _>(screen, "", Point::new(16, IP_AT.y), TEXT, BG)?;
-    draw_fixed_text::<30, _>(screen, "", Point::new(16, RSSI_AT.y), TEXT, BG)
+    let rf = radio::snapshot();
+    draw_body_row(
+        screen,
+        "CC1101",
+        rf.status(),
+        122,
+        if rf.error.is_none() { READY } else { MUTED },
+    )?;
+    Ok(())
 }
 
 fn draw_wifi_status<D: DrawTarget<Color = Rgb565>>(
@@ -389,7 +396,7 @@ fn draw_ip<D: DrawTarget<Color = Rgb565>>(
         write!(text, "{ip}").expect("IPv4 fits in 15 characters");
     }
     let value = if text.is_empty() { "-" } else { &text };
-    draw_fixed_text::<17, _>(screen, value, IP_AT, MUTED, BG)
+    draw_fixed_text::<15, _>(screen, value, IP_AT, MUTED, BG)
 }
 
 fn draw_rssi<D: DrawTarget<Color = Rgb565>>(
@@ -401,7 +408,7 @@ fn draw_rssi<D: DrawTarget<Color = Rgb565>>(
         write!(text, "{rssi} dBm").expect("RSSI fits in 15 characters");
     }
     let value = if text.is_empty() { "-" } else { &text };
-    draw_fixed_text::<17, _>(screen, value, RSSI_AT, MUTED, BG)
+    draw_fixed_text::<15, _>(screen, value, RSSI_AT, MUTED, BG)
 }
 
 fn draw_hardware<D: DrawTarget<Color = Rgb565>>(
@@ -411,11 +418,11 @@ fn draw_hardware<D: DrawTarget<Color = Rgb565>>(
     // Compact the static description into the header and one body row.
     let mhz = cpu_clock().as_hz() / 1_000_000;
     let mut cpu = String::<30>::new();
-    write!(cpu, "ESP32 LX6 x2 {mhz} MHz | esp-hal").expect("ESP32 clock fits in three digits");
+    write!(cpu, "ESP32 LX6 x2 {mhz}MHz esp-hal").expect("ESP32 clock fits in three digits");
     draw_fixed_text::<30, _>(screen, &cpu, Point::new(16, 62), TEXT, BG)?;
-    draw_body_label(screen, "Battery level", 82)?;
-    draw_fixed_text::<14, _>(screen, "Battery status", Point::new(16, 102), TEXT, BG)?;
-    draw_fixed_text::<18, _>(screen, "Running on battery", Point::new(16, 122), TEXT, BG)?;
+    // Centre the power rows between the processor and network groups.
+    draw_fixed_text::<14, _>(screen, "Battery state", Point::new(16, STATE_Y), TEXT, BG)?;
+    draw_fixed_text::<14, _>(screen, "Running on", Point::new(16, SOURCE_Y), TEXT, BG)?;
     draw_body_label(screen, "IPv4", IP_AT.y)?;
     draw_body_label(screen, "Wi-Fi signal", RSSI_AT.y)?;
     draw_ip(screen, wifi.ip)?;
@@ -427,29 +434,21 @@ fn draw_battery<D: DrawTarget<Color = Rgb565>>(
     current: battery::Reading,
     previous: Option<battery::Reading>,
 ) -> Result<(), D::Error> {
-    if previous.is_none_or(|old| old.level != current.level) {
-        draw_fixed_text::<17, _>(
-            screen,
-            current.level_label(),
-            Point::new(146, 82),
-            MUTED,
-            BG,
-        )?;
-    }
-    if previous.is_none_or(|old| old.status != current.status) {
+    let state = current.state_label();
+    if previous.is_none_or(|old| old.state_label() != state) {
         draw_fixed_text::<15, _>(
             screen,
-            current.status.label(),
-            Point::new(166, 102),
+            state,
+            Point::new(HARDWARE_VALUE_X, STATE_Y),
             MUTED,
             BG,
         )?;
     }
     if previous.is_none_or(|old| old.running_on_battery != current.running_on_battery) {
-        draw_fixed_text::<11, _>(
+        draw_fixed_text::<15, _>(
             screen,
             current.source_label(),
-            Point::new(206, 122),
+            Point::new(HARDWARE_VALUE_X, SOURCE_Y),
             MUTED,
             BG,
         )?;
@@ -501,8 +500,7 @@ fn draw_fixed_text<const WIDTH: usize, D: DrawTarget<Color = Rgb565>>(
     foreground: Rgb565,
     background: Rgb565,
 ) -> Result<(), D::Error> {
-    let mut padded = [b' '; WIDTH];
-    padded[..text.len()].copy_from_slice(text.as_bytes());
+    let padded = display_text::padded::<WIDTH>(text);
     let text = str::from_utf8(&padded).expect("padding preserves UTF-8");
     let style = MonoTextStyleBuilder::new()
         .font(&FONT_10X20)

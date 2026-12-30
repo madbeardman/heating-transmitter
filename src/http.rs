@@ -149,6 +149,7 @@ fn render(out: &mut impl Write, route: Route, stack: Stack<'_>) -> core::fmt::Re
                 wifi::Status::Reconnecting => "reconnecting",
             },
             battery::snapshot(),
+            crate::radio::snapshot(),
         ),
         Route::Diagnostics => {
             let heap = esp_alloc::HEAP.stats();
@@ -163,7 +164,7 @@ fn render(out: &mut impl Write, route: Route, stack: Stack<'_>) -> core::fmt::Re
                 reconnections: wifi.reconnections,
                 backlight_on: display::backlight_on(),
             }
-            .json(out)
+            .json(out, crate::radio::snapshot())
         }
         Route::Health => out.write_str(protocol::HEALTH),
     }

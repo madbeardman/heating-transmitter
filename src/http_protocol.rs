@@ -9,7 +9,10 @@ use core::{
 #[path = "battery.rs"]
 mod battery;
 #[cfg(not(test))]
-use crate::battery;
+use crate::{battery, radio};
+#[cfg(test)]
+#[path = "radio.rs"]
+mod radio;
 
 pub const REQUEST_LIMIT: usize = 1024;
 
@@ -147,13 +150,15 @@ pub fn status_json(
     uptime: u64,
     wifi: &'static str,
     battery: battery::Reading,
+    rf: radio::Report,
 ) -> fmt::Result {
     // The caller supplies one of the firmware's fixed Wi-Fi state names.
     write!(
         out,
-        "{{\"device_name\":\"{}\",\"firmware_version\":\"{}\",\"uptime_seconds\":{uptime},\"system_status\":\"ready\",\"wifi_status\":\"{wifi}\",\"rf_module_status\":\"not_initialised\",",
+        "{{\"device_name\":\"{}\",\"firmware_version\":\"{}\",\"uptime_seconds\":{uptime},\"system_status\":\"ready\",\"wifi_status\":\"{wifi}\",\"rf_module_status\":\"{}\",",
         env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        rf.status()
     )?;
     out.write_str(r#""battery_level_percent":"#)?;
     number(out, battery.level)?;
@@ -182,7 +187,7 @@ pub struct Heap {
 }
 
 impl Diagnostics {
-    pub fn json(&self, out: &mut impl Write) -> fmt::Result {
+    pub fn json(&self, out: &mut impl Write, rf: radio::Report) -> fmt::Result {
         write!(
             out,
             "{{\"hardware_model\":\"M5Stack Basic Core v2.7\",\"ipv4_address\":"
@@ -204,9 +209,11 @@ impl Diagnostics {
         number(out, self.heap.as_ref().map(|heap| heap.peak))?;
         write!(
             out,
-            ",\"wifi_reconnection_count\":{},\"display_backlight_on\":{}}}",
+            ",\"wifi_reconnection_count\":{},\"display_backlight_on\":{}",
             self.reconnections, self.backlight_on
-        )
+        )?;
+        rf.diagnostics(out)?;
+        out.write_str("}")
     }
 }
 
@@ -290,7 +297,14 @@ mod tests {
     fn serializes_health_and_status() {
         assert_eq!(HEALTH, r#"{"status":"ok"}"#);
         let mut json = String::new();
-        status_json(&mut json, 42, "reconnecting", battery::Reading::default()).unwrap();
+        status_json(
+            &mut json,
+            42,
+            "reconnecting",
+            battery::Reading::default(),
+            radio::Report::default(),
+        )
+        .unwrap();
         assert_eq!(
             json,
             concat!(
@@ -342,6 +356,7 @@ mod tests {
                     status,
                     running_on_battery: source,
                 },
+                radio::Report::default(),
             )
             .unwrap();
             assert!(out.ends_with(suffix));
@@ -352,10 +367,12 @@ mod tests {
     #[test]
     fn serializes_present_and_unavailable_diagnostics() {
         let mut json = String::new();
-        Diagnostics::default().json(&mut json).unwrap();
+        Diagnostics::default()
+            .json(&mut json, radio::Report::default())
+            .unwrap();
         assert_eq!(
             json,
-            r#"{"hardware_model":"M5Stack Basic Core v2.7","ipv4_address":null,"rssi_dbm":null,"heap_total_bytes":null,"heap_used_bytes":null,"heap_free_bytes":null,"heap_peak_used_bytes":null,"wifi_reconnection_count":0,"display_backlight_on":false}"#
+            r#"{"hardware_model":"M5Stack Basic Core v2.7","ipv4_address":null,"rssi_dbm":null,"heap_total_bytes":null,"heap_used_bytes":null,"heap_free_bytes":null,"heap_peak_used_bytes":null,"wifi_reconnection_count":0,"display_backlight_on":false,"rf_partnum":null,"rf_version":null,"rf_marcstate":null,"rf_init_error":null}"#
         );
         json.clear();
         Diagnostics {
@@ -369,11 +386,49 @@ mod tests {
             reconnections: 2,
             backlight_on: true,
         }
-        .json(&mut json)
+        .json(&mut json, radio::Report::default())
         .unwrap();
         assert_eq!(
             json,
-            r#"{"hardware_model":"M5Stack Basic Core v2.7","ipv4_address":"192.0.2.1","rssi_dbm":-51,"heap_total_bytes":1000,"heap_used_bytes":250,"heap_free_bytes":750,"heap_peak_used_bytes":400,"wifi_reconnection_count":2,"display_backlight_on":true}"#
+            r#"{"hardware_model":"M5Stack Basic Core v2.7","ipv4_address":"192.0.2.1","rssi_dbm":-51,"heap_total_bytes":1000,"heap_used_bytes":250,"heap_free_bytes":750,"heap_peak_used_bytes":400,"wifi_reconnection_count":2,"display_backlight_on":true,"rf_partnum":null,"rf_version":null,"rf_marcstate":null,"rf_init_error":null}"#
         );
+    }
+
+    #[test]
+    fn radio_telemetry_is_cached_and_independent_of_system_readiness() {
+        for (error, status) in [
+            (None, "idle"),
+            (Some(radio::Fault::Timeout), "ready_timeout"),
+        ] {
+            let rf = radio::Report {
+                part: Some(0),
+                version: Some(20),
+                state: Some(1),
+                error,
+            };
+            let mut out = String::new();
+            status_json(
+                &mut out,
+                u64::MAX,
+                "connected",
+                battery::Reading::default(),
+                rf,
+            )
+            .unwrap();
+            assert!(out.contains(r#""system_status":"ready""#));
+            assert!(out.contains(&format!(r#""rf_module_status":"{status}""#)));
+            out.clear();
+            Diagnostics::default().json(&mut out, rf).unwrap();
+            assert!(out.contains(r#""rf_partnum":0,"rf_version":20,"rf_marcstate":1"#));
+            assert!(out.ends_with(if error.is_some() {
+                r#""rf_init_error":"ready_timeout"}"#
+            } else {
+                r#""rf_init_error":null}"#
+            }));
+            assert!(out.len() <= 512);
+            let mut summary = String::new();
+            rf.hardware_line(&mut summary).unwrap();
+            assert!(summary.len() <= 30);
+        }
     }
 }

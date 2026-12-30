@@ -1,5 +1,107 @@
 # Heating Transmitter development baseline
 
+## v0.2.0 — RF Initialised, Idle · 30 December 2026
+
+The release uses the owner-tested Step 2E.1 firmware. Step 2F updates records
+and validates the existing implementation. The earlier tables below document
+intermediate builds that shared the version. See the [version policy](README.md#versioning-policy).
+
+### Physical acceptance
+
+- The CC1101 and LCD shared SPI3 successfully at boot. PARTNUM 0x00,
+  VERSION 0x14, MARCSTATE 0x01 (IDLE), no initialisation error. The display
+  continued to work after handoff. No intentional sub-GHz RX or TX.
+- Driving GPIO25 low stopped repetitive ticking. The owner accepted one
+  startup tick after flashing and the remaining faint amplifier hiss.
+  The original coupling path remains unknown.
+- Automatic backlight switch-off after 30 seconds, manual wake, fresh content
+  after wake and page changes, and the two-row battery and source display
+  passed owner checks. Wi-Fi, battery monitoring and HTTP endpoints worked.
+- [Discharge and recharge evidence](BENCHMARKS.md) records 48m 11s of
+  confirmed battery operation and about 46m 44s to full charge from boot.
+  USB removal caused a restart. Overnight stability, steady mains power,
+  remaining reset and reconnect checks and reset-time electrical measurements
+  are outside this acceptance result.
+
+### Release checks
+
+Formatting, release Clippy with warnings denied, host tests, locked offline
+release compilation, merged image generation, Git whitespace checks and the
+sensitive-file audit passed. All 50 host tests passed. The release matched
+the Step 2E.1 application size (598,256 bytes), static data (107,768 bytes)
+and instruction RAM (57,180 bytes). A forced recompilation reproduced the
+release ELF and merged image byte for byte locally. The pre-existing local
+merged image had a different checksum. The reason is unresolved and no
+readback of the installed board was performed. Acceptance attaches to the
+tested source baseline. Keep configured binaries private.
+
+## v0.2.0 development · Step 2E.1
+
+[Visual acceptance checklist](README.md#step-2e1-physical-checks). Accepted by the owner.
+The Dashboard started values at x=146. Hardware's later value column at x=166
+left two ten-pixel cells uncovered after the old 13-cell label. This explains
+the initial letters from Initialised and Connected between labels and values.
+Both page directions and wake now erase the complete body before rendering.
+The shared frame stays in place. Ordinary updates remain field-only.
+
+| Locked offline release | Step 2E | Step 2E.1 | Change |
+|---|---:|---:|---:|
+| Application bytes | 598,336 | 598,256 | −80 |
+| Static data RAM including reserved heap | 107,792 | 107,768 | −24 |
+| Instruction RAM including vectors | 57,180 | 57,180 | 0 |
+| Host tests | 45 | 50 | +5 |
+
+The LCD combines validated charge completion and gauge bands into one state
+and shows the supply separately. The host suite checks full versus 100%,
+bands, unknowns, sources and padding. PMIC and HTTP formats remain unchanged.
+
+## v0.2.0 development · Step 2E
+
+[30-second inactivity and hardware-page checks](README.md#step-2e1-physical-checks).
+The owner confirmed Step 2E startup, the 30-second timeout, UART inactivity
+message, false backlight diagnostics and CC1101 P00 V14 S01. Wi-Fi, HTTP and
+battery monitoring worked. Runtime heap used/free/peak was 47,792 / 25,936 /
+51,068 bytes. One startup tick after flashing was accepted. No recurring tick
+was reported. Old Dashboard characters remained visible on the hardware page.
+
+| Locked offline release | Step 2D | Step 2E | Change |
+|---|---:|---:|---:|
+| Application bytes | 598,032 | 598,336 | +304 |
+| Static data RAM including reserved heap | 107,752 | 107,792 | +40 |
+| Instruction RAM including vectors | 57,180 | 57,180 | 0 |
+| Host tests | 35 | 45 | +10 |
+
+GPIO32 is controlled by the existing display loop. No new task or PMIC writes.
+The System/Hardware page keeps the 10 × 20 font and aligns the battery level,
+status and network values. The 18-character source label has its own value column.
+The power-transition checks remain open.
+
+## v0.2.0 development · Step 2D
+
+[GPIO25 low and listening procedure](docs/CC1101-HARDWARE-INTEGRATION.md#speaker-input--step-2d).
+Application 598,032 bytes (+224 versus 2C), static data RAM 107,752 bytes
+and instruction RAM 57,180 bytes (both unchanged). All 35 host tests passed.
+The owner confirmed that holding GPIO25 low eliminated ticking during Step 2D. The electrical cause remains unconfirmed. Reported runtime heap use was 47,792 bytes. The development version and
+image filename are shared with 2C. Identify builds by the application size or hash.
+
+## v0.2.0 development · Step 2C
+
+[CC1101 wiring, boot probe and supervised checklist](docs/CC1101-HARDWARE-INTEGRATION.md).
+The owner verified Step 2C identification (00/14/01 hex), both pages, Wi-Fi, HTTP and battery monitoring. Runtime heap was reported consistent with v0.1.1. The v0.1.1 benchmarks remain the comparison point.
+
+| Locked release metric | v0.1.1 | Step 2C | Delta |
+|---|---:|---:|---:|
+| Application bytes | 590,816 | 597,808 | +6,992 |
+| Static data RAM including heap reservation | 107,568 | 107,752 | +184 |
+| Instruction RAM including vectors | 57,180 | 57,180 | 0 |
+| Host tests | 23 | 35 | +12 |
+
+Static data RAM sums .data, .data.wifi, .bss and .noinit. The 72 KiB reserved
+heap remains included. Runtime usage and electrical behaviour require the board.
+The merged image occupies 16 MiB with padding. Protect the ELF and image as
+local credentials may be embedded.
+
+
 See [v0.1.1 — No RF](BENCHMARKS.md) for physical results, limitations and planned work. The historical v0.1.0 sections below describe the original configuration.
 
 ## v0.1.0 development baseline
@@ -66,9 +168,9 @@ At the end, check for unexpected reboots, unrecovered outages and sustained
 growth in current heap use under comparable request load. Check that the LCD
 and buttons still respond. Review any faults alongside local network events.
 Record the actual start and end times, gaps and observations in a separate test
-result. The extended run is planned and has no recorded outcome yet.
+result. No result is recorded here for that historical test plan.
 
-## Outstanding limits
+## Historical v0.1.0 limits
 
 - The HTTP API is read-only, unauthenticated and unencrypted. It is intended
   for trusted local networks.
@@ -127,8 +229,8 @@ The release image contains local credentials. Keep both ELF and image private.
 5. Switch off the backlight with A. Confirm the diagnostics flag is false.
    Poll /status with timestamps from the LAN every five seconds throughout.
 6. Disconnect USB-C while the transmitter runs with the pack enabled. The
-   serial port will disappear. Keep observing over Wi-Fi. Verify that HTTP
-   and ping remain available and uptime advances by roughly the elapsed time.
+   serial port will disappear. Expect a reboot on USB removal. Reacquire the address and verify HTTP,
+   ping and advancing uptime after recovery.
    Within one or two samples check discharging and true for a supported
    non-empty gauge. Record any unknown, reboot or gap. Turn the backlight on
    briefly to compare the hardware page, then switch it off again.

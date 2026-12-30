@@ -10,8 +10,6 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use embassy_time::Timer;
-
 use embedded_graphics::{
     mono_font::{MonoTextStyle, MonoTextStyleBuilder, ascii::FONT_10X20},
     pixelcolor::Rgb565,
@@ -20,7 +18,6 @@ use embedded_graphics::{
     text::{Baseline, Text},
 };
 use embedded_hal::delay::DelayNs;
-use embedded_hal_bus::spi::ExclusiveDevice;
 use esp_hal::{
     clock::cpu_clock,
     gpio::{Level, Output, OutputConfig},
@@ -93,13 +90,12 @@ impl DisplayPins {
         battery::BusPins,
         esp_hal::peripherals::GPIO25<'static>,
     ) {
+        radio::install(peripherals.IO_MUX, peripherals.GPIO13, peripherals.GPIO35);
         let pins = Self {
             gpio32: peripherals.GPIO32,
             gpio14: peripherals.GPIO14,
             radio: radio::Pins {
                 cs: peripherals.GPIO15,
-                gdo0: peripherals.GPIO13,
-                gdo2: peripherals.GPIO35,
             },
             gpio4: peripherals.GPIO4,
             gpio27: peripherals.GPIO27,
@@ -132,21 +128,20 @@ pub async fn run(pins: DisplayPins) {
     let dc = Output::new(pins.gpio27, Level::Low, OutputConfig::default());
     let reset = Output::new(pins.gpio33, Level::High, OutputConfig::default());
     let mut guard = pins.radio.inactive();
-    // SPI3 is borrowed by the probe once, then moved into the LCD for life.
-    let Some(spi) = radio::initialise(&mut guard, pins.spi3, pins.gpio18, pins.gpio23, pins.gpio19)
-    else {
+    let Some(owner) = radio::initialise(
+        &mut guard,
+        lcd_cs,
+        pins.spi3,
+        pins.gpio18,
+        pins.gpio23,
+        pins.gpio19,
+    ) else {
         println!("Display: SPI unavailable");
         return;
     };
 
     let mut delay = DisplayDelay;
-    let device = match ExclusiveDevice::new(spi, lcd_cs, DisplayDelay) {
-        Ok(device) => device,
-        Err(error) => {
-            println!("Display: chip-select setup failed: {:?}", error);
-            return;
-        }
-    };
+    let device = owner.lcd();
     let mut buffer = [0; 512];
     let interface = SpiInterface::new(device, dc, &mut buffer);
     let mut screen = match Builder::new(ILI9342CRgb565, interface)
@@ -186,8 +181,18 @@ pub async fn run(pins: DisplayPins) {
     BACKLIGHT_ON.store(true, Ordering::Relaxed);
     println!("Display: initialised, diagnostic screen drawn, backlight enabled");
 
+    owner.request_check();
     loop {
-        Timer::after_millis(5).await;
+        if let Err(error) = owner.service() {
+            println!("SPI3 stopped: {:?}", error);
+            break;
+        }
+        owner.log();
+        owner.wait().await;
+        if let Err(error) = owner.service() {
+            println!("SPI3 stopped: {:?}", error);
+            break;
+        }
         let elapsed = Instant::now().duration_since_epoch();
         let now_ms = elapsed.as_millis();
         let presses = buttons.poll(now_ms);
@@ -205,7 +210,7 @@ pub async fn run(pins: DisplayPins) {
             );
         }
         if presses.c {
-            println!("Button C: reserved press");
+            owner.toggle();
         }
         if presses.b {
             println!("Button B: {}", page.name());
@@ -217,6 +222,7 @@ pub async fn run(pins: DisplayPins) {
         let wifi = wifi::snapshot();
         // Refresh the entire selected page before exposing it, even on a same-page wake.
         if !was_lit || page != drawn_page {
+            owner.request_check();
             // The two pages use different field widths. Erase gaps as well as glyphs.
             // Startup already cleared the panel. Header and footer use opaque fixed cells.
             let body = Rectangle::new(Point::new(0, 60), Size::new(320, 122));
@@ -318,7 +324,7 @@ fn draw_frame<D: DrawTarget<Color = Rgb565>>(screen: &mut D, seconds: u64) -> Re
     label(screen, "Uptime", 16, 189, MUTED)?;
     draw_uptime(screen, seconds)?;
     label(screen, "A: Light", 8, 220, TEXT)?;
-    label(screen, "C: Reserved", 202, 220, MUTED)
+    label(screen, "C: RX test", 202, 220, MUTED)
 }
 
 fn draw_page<D: DrawTarget<Color = Rgb565>>(

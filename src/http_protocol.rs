@@ -21,6 +21,7 @@ pub enum Route {
     Health,
     Status,
     Diagnostics,
+    Thermostat,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,6 +132,7 @@ fn parse_head(bytes: &[u8]) -> Result<Route, Failure> {
     match target {
         "/health" => Ok(Route::Health),
         "/status" => Ok(Route::Status),
+        "/thermostat" => Ok(Route::Thermostat),
         "/diagnostics" => Ok(Route::Diagnostics),
         _ => Err(Failure::NotFound),
     }
@@ -144,6 +146,37 @@ fn token(value: &str) -> bool {
 }
 
 pub const HEALTH: &str = r#"{"status":"ok"}"#;
+
+// Observed groups are roughly ten minutes apart. Allow two minutes of jitter.
+const FRESH_US: u64 = 720_000_000;
+
+pub fn thermostat_json(
+    out: &mut impl Write,
+    latest: Option<radio::Reading>,
+    live: bool,
+    now_us: u64,
+) -> fmt::Result {
+    let Some(r) = latest else {
+        return out.write_str(r#"{"availability":"unavailable","available":false,"age_seconds":null,"candidate_id":null,"heating_demand":null,"measured_temperature_c":null,"target_temperature_c":null}"#);
+    };
+    let age = now_us.saturating_sub(r.received_us);
+    let available = live && age < FRESH_US;
+    let availability = if available { "current" } else { "stale" };
+    write!(
+        out,
+        r#"{{"availability":"{availability}","available":{available},"age_seconds":{},"candidate_id":"{:02X}{:02X}","heating_demand":"#,
+        age / 1_000_000,
+        r.candidate_id[0],
+        r.candidate_id[1]
+    )?;
+    number(out, available.then_some(r.demand))?;
+    write!(
+        out,
+        r#","measured_temperature_c":{},"target_temperature_c":{}}}"#,
+        radio::Celsius(r.measured),
+        radio::Celsius(r.target)
+    )
+}
 
 pub fn status_json(
     out: &mut impl Write,
@@ -229,12 +262,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thermostat_availability_age_and_demand_expiry() {
+        let mut json = String::new();
+        thermostat_json(&mut json, None, true, 0).unwrap();
+        assert_eq!(
+            json,
+            r#"{"availability":"unavailable","available":false,"age_seconds":null,"candidate_id":null,"heating_demand":null,"measured_temperature_c":null,"target_temperature_c":null}"#
+        );
+        let mut r = radio::Reading {
+            received_us: 1_999_999,
+            candidate_id: [0x01, 0xab],
+            demand: true,
+            measured: 1803,
+            target: 2000,
+        };
+        json.clear();
+        thermostat_json(&mut json, Some(r), true, r.received_us + FRESH_US - 1).unwrap();
+        assert_eq!(
+            json,
+            r#"{"availability":"current","available":true,"age_seconds":719,"candidate_id":"01AB","heating_demand":true,"measured_temperature_c":18.03,"target_temperature_c":20.00}"#
+        );
+        for (live, elapsed) in [
+            (false, 0),
+            (true, FRESH_US),
+            (true, u64::MAX - r.received_us),
+        ] {
+            json.clear();
+            thermostat_json(&mut json, Some(r), live, r.received_us + elapsed).unwrap();
+            assert!(json.starts_with(r#"{"availability":"stale","available":false,"#));
+            assert!(json.contains(r#""heating_demand":null"#));
+            assert!(json.len() <= 512);
+        }
+        r.demand = false;
+        json.clear();
+        thermostat_json(&mut json, Some(r), true, r.received_us).unwrap();
+        assert!(json.contains(r#""heating_demand":false"#));
+        assert_eq!(
+            request(b"POST /thermostat HTTP/1.0\r\n\r\n"),
+            Some(Err(Failure::MethodNotAllowed))
+        );
+    }
+
+    #[test]
+    fn runtime_status_and_last_verified_state_are_independent() {
+        for (state, runtime_error, label) in [
+            (None, false, "not_initialised"),
+            (Some(1), false, "idle"),
+            (Some(13), false, "receiving"),
+            (Some(17), false, "error"),
+            (Some(13), true, "error"),
+        ] {
+            let report = radio::Report {
+                state,
+                runtime_error,
+                ..Default::default()
+            };
+            let mut json = String::new();
+            status_json(
+                &mut json,
+                1,
+                "connected",
+                battery::Reading::default(),
+                report,
+            )
+            .unwrap();
+            assert!(json.contains(&format!(r#""rf_module_status":"{label}""#)));
+            json.clear();
+            Diagnostics::default().json(&mut json, report).unwrap();
+            let value = state.map_or_else(|| "null".to_string(), |v| v.to_string());
+            assert!(json.contains(&format!(r#""rf_marcstate":{value},"rf_init_error":null"#)));
+        }
+    }
+    #[test]
     fn routes_all_get_endpoints_and_supports_split_reads() {
         assert_eq!(request(b"GET /heal"), None);
         for (path, route) in [
             ("/health", Route::Health),
             ("/status", Route::Status),
             ("/diagnostics", Route::Diagnostics),
+            ("/thermostat", Route::Thermostat),
         ] {
             let req = format!("GET {path} HTTP/1.1\r\nHost: device\r\n\r\n");
             assert_eq!(request(req.as_bytes()), Some(Ok(route)));
@@ -396,15 +502,13 @@ mod tests {
 
     #[test]
     fn radio_telemetry_is_cached_and_independent_of_system_readiness() {
-        for (error, status) in [
-            (None, "idle"),
-            (Some(radio::Fault::Timeout), "ready_timeout"),
-        ] {
+        for (error, status) in [(None, "idle"), (Some(radio::Fault::Timeout), "error")] {
             let rf = radio::Report {
                 part: Some(0),
                 version: Some(20),
                 state: Some(1),
                 error,
+                ..Default::default()
             };
             let mut out = String::new();
             status_json(

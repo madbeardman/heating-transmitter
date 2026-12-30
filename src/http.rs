@@ -138,6 +138,15 @@ async fn reset(socket: &mut TcpSocket<'_>) {
 fn render(out: &mut impl Write, route: Route, stack: Stack<'_>) -> core::fmt::Result {
     let wifi = wifi::snapshot();
     match route {
+        Route::Thermostat => {
+            let (latest, live) = crate::radio::thermostat();
+            protocol::thermostat_json(
+                out,
+                latest,
+                live,
+                Instant::now().duration_since_epoch().as_micros(),
+            )
+        }
         Route::Status => protocol::status_json(
             out,
             Instant::now().duration_since_epoch().as_secs(),

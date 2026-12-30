@@ -1,6 +1,6 @@
 [package]
 name = "heating-transmitter"
-version = "0.2.0"
+version = "0.4.4"
 edition = "2024"
 publish = false
 
@@ -13,7 +13,6 @@ bench = false
 [dependencies]
 embedded-graphics = "0.8.1"
 embedded-hal = "1.0.0"
-embedded-hal-bus = "0.3.0"
 mipidsi = "0.10.0"
 esp-hal = { version = "1.3.0", features = ["esp32", "unstable"] }
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32"] }

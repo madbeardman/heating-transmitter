@@ -1,9 +1,7 @@
-# Heating Transmitter
-
-**v0.2.0 — RF Initialised, Idle** · Released 30 December 2026.
-The installed M146 shares SPI3 with the LCD during startup. The boot probe
+**v0.4.4 — RF session UART logging, pending physical acceptance**
+The installed M146 shares SPI3 with the LCD at runtime. The boot probe
 confirmed PARTNUM 0x00, VERSION 0x14 and MARCSTATE 0x01 (IDLE) without error.
-The CC1101 stays idle with no intentional reception or transmission. Wi-Fi and
+The CC1101 boots in IDLE. Button C starts or stops passive reception. Wi-Fi and
 the read-only HTTP service remain active. No heating control is enabled.
 
 The owner verified the 30-second timeout, manual wake, clean rendering after
@@ -20,7 +18,7 @@ remains unknown.
 | Version | Milestone |
 |---|---|
 | v0.2.0 | Released: CC1101 initialisation in IDLE and display improvements |
-| v0.3.x | Authenticated local OTA updates, firmware validation, rollback and recovery |
+| v0.3.x | Parked — authenticated local OTA updates, firmware validation, rollback and recovery |
 | v0.4.x | RF reception and Salus packet decoding |
 | v0.5.x | RF diagnostics and range testing |
 | v0.6.x | RF transmission and receiver control |
@@ -29,9 +27,10 @@ remains unknown.
 | v0.9.x | Power optimisation and household trials |
 | v1.0.0 | Production release |
 
-OTA comes first so the transmitter can be installed in the garage before
-later RF work requires repeated firmware changes. Step 3A will investigate the
-architecture. Updates still require manual flashing in v0.2.0.
+[Step 4A — Passive Salus reception](docs/RF-RECEPTION-ARCHITECTURE.md) is approved.
+Steps 4B–4C passed physical acceptance. Step 4D awaits an on-air comparison.
+[Step 3A — Local OTA architecture](docs/OTA-ARCHITECTURE.md) is parked.
+Use manual USB flashing for the current release.
 
 ## Versioning policy
 
@@ -204,9 +203,58 @@ text and shapes, `embedded-hal-bus` for device transactions and `embedded-hal`
 for the delay trait. Display transactions use a 512-byte scratch buffer. A small
 delay adapter uses the stable esp-hal monotonic timer.
 
-SPI3 is shared sequentially. GPIO15 selects the CC1101 for the boot probe at 1
-MHz, then the LCD owns the controller at 10 MHz. GPIO13 and 35 are inputs. GPIO4
-stays high. Keep the microSD slot empty during validation.
+The display task owns SPI3. It serves a 1 MHz CC1101 MARCSTATE read after
+startup and before page changes or wake redraws, then restores 10 MHz for the LCD.
+GPIO15 and GPIO14 select one device at a time. GPIO13 and 35 remain inputs.
+GPIO4 stays high. Keep the microSD slot empty during validation.
+
+### Supervised Family C session (v0.4.4)
+
+With antenna fitted and UART at 115200, confirm the boot IDLE check, then
+press and release **C** once. Press C again to stop or wait 40 minutes.
+Expect these UART lines alongside the existing diagnostics:
+
+```text
+Button C pressed: requesting RF reception
+RF reception started: RX verified
+
+Button C pressed: requesting RF stop
+RF reception stopped: IDLE verified
+```
+
+Automatic expiry instead prints:
+
+```text
+RF reception stopped: 40-minute session limit reached
+RF module: IDLE verified
+```
+
+A request does not confirm a state change. Check any failure line and the
+separate cleanup result in the technical summary.
+
+Only the front button starts reception. Reset returns to the idle boot path.
+
+v0.4.3 passed physical checks for corrected measured temperature decoding and
+stale thermostat data handling.
+
+v0.4.1 received 15 valid frames in five complete groups in 40 minutes with
+zero lost events, timeouts, overflows, recoveries or drops. Maximum service
+latency was 2.371 ms (2 ms target), maximum rearm 4.795 ms. Automatic IDLE
+passed. Independent RTL-SDR comparison remains outstanding.
+
+UART adds the candidate identifier (bytes 1–2 in wire order), demand (byte 3
+mask 0x20), and temperatures in unsigned hundredths of a degree Celsius.
+UART and `/thermostat` share the same zero-based decoder. Measured bytes 4–5
+are little-endian (`43 07` = 18.59 °C). Target bytes 9–10 are big-endian
+(`07 D0` = 20.00 °C). Only frames passing both checks refresh the single cached reading,
+including after the UART limit.
+
+Observe ordinary thermostat traffic for 35–40 minutes alongside the independent
+SDR. Compare the 16 bytes and relative sync/end times (boot µs) of `C #` lines.
+RSSI uses a nominal 74 dB offset. LQI masks the unused hardware CRC flag.
+UART limits each run to 36 valid records, eight invalid summaries, minute
+counters and final totals. Check page switches, timeout, dark reception, wake,
+battery, Wi-Fi and HTTP. See the [acceptance criteria](docs/RF-RECEPTION-ARCHITECTURE.md).
 
 ## Front buttons
 
@@ -214,7 +262,7 @@ stays high. Keep the microSD slot empty during validation.
 |---|---:|---|
 | A | 39 | Off immediately when lit, wake for 30 seconds when dark |
 | B | 38 | Select the other page even in darkness. Restart the timer only when lit. |
-| C | 37 | Reserved UART0 log. Restart the timer only when lit. |
+| C | 37 | Toggle the Family C session. Restart the timer only when lit. |
 
 The [Basic v2.7 pin map](https://docs.m5stack.com/en/core/Basic_v2.7) and
 [board schematic](https://m5stack.oss-cn-shenzhen.aliyuncs.com/resource/docs/static/pdf/static/en/core/Basic_v2.7.pdf#page=6)
@@ -235,10 +283,9 @@ fresh interval. Holding a key produces just one edge. No permanent-on setting.
 Time, network, battery and HTTP activity never renew this deadline.
 
 When dark, buttons still work without LCD transactions. B changes the selected
-page in memory and C logs only. A refreshes the selected page and uptime from
+page in memory and C toggles reception. A refreshes the selected page and uptime from
 current snapshots before raising the backlight. Partial updates resume while
-visible. The Wi-Fi, HTTP and battery tasks continue. The CC1101 stays in its
-existing boot-identified idle configuration.
+visible. The Wi-Fi, HTTP and battery tasks continue. Reception continues in darkness.
 
 ### USB and battery transitions
 
@@ -266,7 +313,7 @@ The owner accepted this display revision. Keep these checks for regression testi
 3. Allow both pages to time out (~30 seconds). Check /diagnostics shows
    display_backlight_on false. Use A for same-page wake and manual off. Press B
    while dark, then A to wake on the other page. Confirm fresh fields, no
-   remnants and true diagnostics. C stays reserved and renews the timer only
+   remnants and true diagnostics. C toggles RX and renews the timer only
    when lit. Check for silence during clock updates.
 4. Confirm Wi-Fi and reconnect, battery updates, /health, /status and
    /diagnostics while dark. Check USB-C removal and reconnection with the pack
@@ -357,7 +404,7 @@ stack.
 - After deployment approval, verify DHCP and plausible RSSI, turn the test AP
   off and back on, and confirm that Wi-Fi recovers and the address reappears.
   During the outage, verify uptime and both display pages remain responsive and
-  that the backlight and reserved button still behave as before.
+  that the backlight and C button still behave as before.
 
 ## Local HTTP API
 
@@ -370,8 +417,9 @@ server sends no CORS headers.
 | Endpoint | HTTP 200 response |
 |---|---|
 | `GET /health` | `status` is `"ok"` when the HTTP service can reply. This carries no RF or boiler status. |
-| `GET /status` | Includes the three battery fields described above.  `device_name` is the Cargo application name, `firmware_version` is the Cargo version, and `uptime_seconds` comes from the monotonic clock. `system_status` is `"ready"` while the firmware serves requests. `wifi_status` is the last station state (`not_configured`, `connecting`, `connected`, `disconnected` or `reconnecting`). `rf_module_status` is the cached CC1101 probe status (idle on success, otherwise see the hardware guide). |
-| `GET /diagnostics` | `hardware_model` is the configured board name. `ipv4_address` is the DHCP address as a string, and `rssi_dbm` is the last driver sample as an integer. Unavailable data is `null`. `heap_total_bytes`, `heap_used_bytes`, `heap_free_bytes` and `heap_peak_used_bytes` are allocator statistics in bytes, or `null` if unavailable. `wifi_reconnection_count` counts successful new associations that restored a lease after the first acquisition since boot. `display_backlight_on` is the current firmware-controlled output state as a boolean. The cached radio fields are documented in the hardware guide linked above. |
+| `GET /status` | Includes the three battery fields described above.  `device_name` is the Cargo application name, `firmware_version` is the Cargo version, and `uptime_seconds` comes from the monotonic clock. `system_status` is `"ready"` while the firmware serves requests. `wifi_status` is the last station state (`not_configured`, `connecting`, `connected`, `disconnected` or `reconnecting`). `rf_module_status` is `not_initialised`, `idle`, `receiving` or `error` based on verified hardware state and faults. |
+| `GET /diagnostics` | `hardware_model` is the configured board name. `ipv4_address` is the DHCP address as a string, and `rssi_dbm` is the last driver sample as an integer. Unavailable data is `null`. `heap_total_bytes`, `heap_used_bytes`, `heap_free_bytes` and `heap_peak_used_bytes` are allocator statistics in bytes, or `null` if unavailable. `wifi_reconnection_count` counts successful new associations that restored a lease after the first acquisition since boot. `display_backlight_on` is the current firmware-controlled output state as a boolean. `rf_marcstate` is the last verified hardware value (1 IDLE, 13 RX, null before verification), including during recovery and shutdown. `rf_init_error` retains the boot fault. HTTP never queries SPI. |
+| `GET /thermostat` | `availability` is `unavailable` before the first valid frame, `current` during verified RX for less than 720 seconds after a valid frame in this session, otherwise `stale`. The 12-minute limit allows two minutes beyond the observed ten-minute cadence. Only current readings set `available:true` and a boolean `heating_demand`. Otherwise demand is null. `age_seconds` counts whole seconds since frame end. `candidate_id` (four hex digits), `measured_temperature_c` and `target_temperature_c` remain as last observations when stale. These fields and age are null before reception. |
 
 The 72 KiB heap reservation serves the allocator. Reported usage covers that
 allocator's managed regions and includes its bookkeeping. It excludes static
@@ -407,6 +455,7 @@ base=http://192.168.1.59
 curl -i --max-time 5 "$base/health"
 curl -i --max-time 5 "$base/status"
 curl -i --max-time 5 "$base/diagnostics"
+curl -i --max-time 5 "$base/thermostat"
 curl -i --max-time 5 "$base/unknown"
 curl -i --max-time 5 -X POST "$base/status"
 curl -i --max-time 5 -H "X-Test: $(printf '%01024d' 0)" "$base/health"
@@ -443,7 +492,7 @@ rustc +stable --edition 2024 --test src/display_text.rs -o target/display_text-t
 ./target/display_text-tests
 rustc +stable --edition 2024 --test src/wifi_retry.rs -o target/wifi-retry-tests
 ./target/wifi-retry-tests
-CARGO_PKG_NAME=heating-transmitter CARGO_PKG_VERSION=0.2.0 \
+CARGO_PKG_NAME=heating-transmitter CARGO_PKG_VERSION=0.4.4 \
   rustc +stable --edition 2024 --test src/http_protocol.rs -o target/http-tests
 ./target/http-tests
 ```
@@ -457,7 +506,7 @@ an ESP32 image from the linked ELF for an offline image check.
 ```sh
 espflash save-image --chip esp32 --flash-size 16mb --merge \
   target/xtensa-esp32-none-elf/release/heating-transmitter \
-  target/heating-transmitter-esp32-v0.2.0.bin
+  target/heating-transmitter-esp32-v0.4.4.bin
 ```
 
 ## Flash and monitor after review and explicit approval
@@ -483,7 +532,7 @@ already booted when monitoring starts, use the board's reset control while the
 monitor is open. Example successful startup (interleaved task messages omitted):
 
 ```text
-heating-transmitter v0.2.0 startup successful
+heating-transmitter v0.4.4 startup successful
 Display: initialising ILI9342C (320x240, SPI mode 0 at 10 MHz)
 CC1101: idle Report { part: Some(0), version: Some(20), state: Some(1), error: None }
 Display: initialised, diagnostic screen drawn, backlight enabled
@@ -491,6 +540,5 @@ Display: initialised, diagnostic screen drawn, backlight enabled
 
 For a button regression check, verify the dashboard and both footers. Hold A and
 B individually to check that each acts once, then release and press again. With
-the backlight off, switch pages with B and press C to confirm its reserved UART
-message. Turn the backlight on and verify that the selected page and elapsed
+the backlight off, switch pages with B and press C to check the RX start message, then C again to stop. Turn the backlight on and verify that the selected page and elapsed
 uptime are correct.

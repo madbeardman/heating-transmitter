@@ -1,5 +1,100 @@
 # Heating Transmitter
 
+**[v0.1.1 — No RF](BENCHMARKS.md)** records the tested hardware, endurance, stability, mains power and release limitations. No RF refers to the CC1101. Wi-Fi remains enabled.
+
+## v0.1.1 · Battery and power monitoring
+
+On Basic Core v2.7, press **B** to view the hardware page. It shows the four-step
+battery gauge, charger state and whether the unit is running on battery. Wait
+five seconds for the first reading. Button A still controls the backlight and
+monitoring continues in the dark. See the [build comparison and physical
+checklist](DEVELOPMENT-BASELINE.md#v011-battery-monitoring-review).
+
+### Board and register evidence
+
+M5Stack specifies the **custom I²C IP5306** for the Basic v2.7. The schematic
+identifies U5 as IP5306_I2C, with GPIO21 as SDA and GPIO22 as SCL on the bus
+shared with Port A. The seven-bit address is **0x75** (wire bytes 0xEA/0xEB).
+These two pins were free in the transmitter. I2C0 uses them at 100 kHz.
+Leave the external bus free of address conflicts. The LCD, SD select, button
+and backlight pins retain their assignments. The installed CC1101 has its
+switches off and its driver remains uninitialised.
+
+| Register | Read-only interpretation |
+| --- | --- |
+| 0x00, bits 4 and 5 | Configured charger and boost enables. These settings alone cannot identify the supply. |
+| 0x70, bit 3 | Effective charger enable. M5Stack compares this with the charger configuration to distinguish a disabled charger from loss of input. This flag can remain set at charge completion. |
+| 0x71, bit 3 | Full indication. Its initial state is unspecified. Report full only on a supplied charger with a matching top gauge indication. |
+| 0x78, bits 7:4 | M5Stack’s custom indicator encoding. High nibbles 0, 8, C and E give 100, 75, 50 and 25% respectively. Other codes, including F, yield an unknown level. The low nibble does not encode extra precision. |
+| 0x72, bit 2 | Output load indication. It cannot establish the input source. The monitor skips this register. |
+
+The chip document describes the status bits and the read protocol. The 0x78
+mapping comes from the board libraries. A generic IP5306 or another M5Stack
+model may have a different interface. The chip has no cell-presence flag,
+current measurement or voltage ADC. The schematic provides no dedicated
+ESP32 battery-voltage input. The level is an indicator band, so the top
+band can still accompany charging. A missing pack can mimic an installed
+cell on USB. An attached, enabled pack and the normal board power path are
+assumptions for interpreting the indications. A known disconnected pack
+invalidates the gauge and charge interpretation even when the chip responds.
+No voltage field is available.
+
+Sources inspected for this release:
+
+- [M5Stack Basic v2.7 pin map and coarse level table](https://docs.m5stack.com/en/core/Basic_v2.7)
+  and [Basic v2.7 schematic, sheets 1 and 2](https://m5stack-doc.oss-cn-shenzhen.aliyuncs.com/654/K001_V2.7_SCH.pdf#page=2).
+- [Injoinic IP5306 I²C register manual, sections 1–3](https://m5stack.oss-cn-shenzhen.aliyuncs.com/resource/docs/datasheet/core/IIC_IP5306_REG_V1.4_cn.pdf)
+  and [M5Stack’s register manual](https://github.com/m5stack/M5-Schematic/blob/master/Core/IIC_IP5306_REG_V1.4.pdf).
+- [M5Stack Power.cpp, level mapping](https://github.com/m5stack/M5Stack/blob/e4e05109297c/src/utility/Power.cpp#L303-L322),
+  [M5Unified IP5306 driver](https://github.com/m5stack/M5Unified/blob/9aac9ffe76ad/src/utility/power/IP5306_Class.inl#L48-L95)
+  and [M5Unified charge-state interpretation and presence limitation](https://github.com/m5stack/M5Unified/blob/9aac9ffe76ad/src/utility/Power_Class.inl#L4401-L4415).
+
+### Sampling and error handling
+
+A separate Embassy task owns I2C0. Every five seconds it reads 0x00, 0x70,
+0x71, 0x78 and 0x70 in that order. Each transfer selects a single register
+and uses a repeated START for its one-byte read. There are no register data
+writes, scans, charger setup or key-flag clears. The two effective flags must
+agree. Embassy limits the whole asynchronous poll to 25 ms. The ESP HAL can
+add bounded synchronous bus cleanup on cancellation or bus faults. A failed
+transfer, timeout, all-high response byte or invalid zero control byte discards
+the sample. The next tick retries. Setup failure leaves the initial unknown
+snapshot until reboot.
+
+A short critical section publishes a single consistent copy. The HTTP and LCD
+paths read that copy without performing bus operations. The hardware page
+draws all fields on entry and then refreshes only changed battery values.
+It retains the 10 × 20 font, with firmware and board details in the header,
+CPU details at y=62, battery rows at y=82, 102 and 122, and network rows at
+y=142 and 162. The bottom body row ends at y=181, just above uptime.
+The rightmost padded value ends at x=315.
+
+### Battery fields on GET /status
+
+| Field | JSON values | Meaning |
+| --- | --- | --- |
+| `battery_level_percent` | 25, 50, 75, 100 or null | Coarse indication. An empty, unrecognised or unavailable gauge is null. |
+| `battery_status` | `charging`, `fully_charged`, `discharging`, `unknown` | Effective charger plus full and level flags, subject to the checks below. |
+| `running_on_battery` | true, false or null | Inferred supply on this board with its internal pack and USB-C as the only external input. |
+
+When charging is configured and effective, the source is external (false).
+With a recognised level, the status is charging until the completion flag
+and top level agree. A full indication at a lower level leaves status unknown.
+For battery operation (true), the configured charger **and** boost must be
+enabled, the effective charger flag must be clear across the sample and the
+gauge must show a recognised non-empty band. This follows the manufacturer’s
+configured/effective distinction with extra checks. A full flag alone can
+remain after unplugging. If charging is disabled or the evidence is insufficient,
+source is null and status is unknown. An independently powered 5 V bus or
+unusual supply arrangement would invalidate the source inference. The PMIC
+does not measure the direction of cell current or provide a USB cable detector.
+
+Before the first successful poll, or after a failed poll, the three additional
+fields read `null`, `"unknown"` and `null`. Hardware labels use Unknown,
+Charging, Discharging and Fully charged, with Yes/No/Unknown for the source.
+Existing clients can continue using the original status keys. Health and
+diagnostics retain their existing formats.
+
 ## Phase 5A software foundation
 
 Version 0.1.0 completed all six software milestones, Steps 5A.8 through 5A.13.
@@ -174,7 +269,7 @@ Requests receive JSON with `Content-Type: application/json` and
 | Endpoint | HTTP 200 response |
 |---|---|
 | `GET /health` | `status` is `"ok"` when the HTTP service can reply. This carries no RF or boiler status. |
-| `GET /status` | `device_name` is the Cargo application name, `firmware_version` is the Cargo version, and `uptime_seconds` comes from the monotonic clock. `system_status` is `"ready"` while the firmware serves requests. `wifi_status` is the last station state (`not_configured`, `connecting`, `connected`, `disconnected` or `reconnecting`). `rf_module_status` is `"not_initialised"`. |
+| `GET /status` | Includes the three battery fields described above.  `device_name` is the Cargo application name, `firmware_version` is the Cargo version, and `uptime_seconds` comes from the monotonic clock. `system_status` is `"ready"` while the firmware serves requests. `wifi_status` is the last station state (`not_configured`, `connecting`, `connected`, `disconnected` or `reconnecting`). `rf_module_status` is `"not_initialised"`. |
 | `GET /diagnostics` | `hardware_model` is the configured board name. `ipv4_address` is the DHCP address as a string, and `rssi_dbm` is the last driver sample as an integer. Unavailable data is `null`. `heap_total_bytes`, `heap_used_bytes`, `heap_free_bytes` and `heap_peak_used_bytes` are allocator statistics in bytes, or `null` if unavailable. `wifi_reconnection_count` counts successful new associations that restored a lease after the first acquisition since boot. `display_backlight_on` is the current firmware-controlled output state as a boolean. |
 
 The 72 KiB heap reservation serves the allocator. Reported usage covers that
@@ -244,20 +339,20 @@ rustc +stable --edition 2024 --test src/buttons.rs -o target/button-tests
 ./target/button-tests
 rustc +stable --edition 2024 --test src/wifi_retry.rs -o target/wifi-retry-tests
 ./target/wifi-retry-tests
-CARGO_PKG_NAME=heating-transmitter CARGO_PKG_VERSION=0.1.0 \
+CARGO_PKG_NAME=heating-transmitter CARGO_PKG_VERSION=0.1.1 \
   rustc +stable --edition 2024 --test src/http_protocol.rs -o target/http-tests
 ./target/http-tests
 ```
 
 The release ELF is `target/xtensa-esp32-none-elf/release/heating-transmitter`.
 The host tests exercise uptime formatting, button debouncing and press edges,
-the Wi-Fi backoff and reconnection count, and HTTP parsing and JSON responses. Generate an ESP32
+the Wi-Fi backoff and reconnection count, battery decoding and recovery, HTTP parsing and JSON responses. Generate an ESP32
 image from the linked ELF for an offline image check.
 
 ```sh
 espflash save-image --chip esp32 --flash-size 16mb --merge \
   target/xtensa-esp32-none-elf/release/heating-transmitter \
-  target/heating-transmitter-esp32.bin
+  target/heating-transmitter-esp32-v0.1.1.bin
 ```
 
 ## Flash and monitor after review and explicit approval
@@ -282,7 +377,7 @@ has already booted when monitoring starts, use the board's reset control
 while the monitor is open. The success path emits the following lines.
 
 ```text
-heating-transmitter v0.1.0 startup successful
+heating-transmitter v0.1.1 startup successful
 Display: initialising ILI9342C (320x240, SPI mode 0 at 10 MHz)
 Display: initialised, diagnostic screen drawn, backlight enabled
 ```

@@ -41,6 +41,7 @@ use mipidsi::{
 };
 
 use crate::{
+    battery,
     buttons::Buttons,
     uptime::clock_digits,
     wifi::{self, Snapshot, Status},
@@ -106,6 +107,7 @@ impl DisplayPins {
         Self,
         esp_hal::peripherals::TIMG0<'static>,
         esp_hal::peripherals::WIFI<'static>,
+        battery::BusPins,
     ) {
         let pins = Self {
             gpio32: peripherals.GPIO32,
@@ -121,7 +123,8 @@ impl DisplayPins {
             gpio38: peripherals.GPIO38,
             gpio37: peripherals.GPIO37,
         };
-        (pins, peripherals.TIMG0, peripherals.WIFI)
+        let power_bus = battery::BusPins(peripherals.I2C0, peripherals.GPIO21, peripherals.GPIO22);
+        (pins, peripherals.TIMG0, peripherals.WIFI, power_bus)
     }
 }
 
@@ -183,9 +186,10 @@ pub async fn run(pins: DisplayPins) {
     let mut drawn_page = page;
     let mut last_second = uptime_seconds();
     let mut drawn_wifi = wifi::snapshot();
+    let mut drawn_battery = battery::Reading::default();
     let mut last_rssi_draw_ms = 0;
-    if let Err(error) =
-        draw_frame(&mut screen, last_second).and_then(|()| draw_page(&mut screen, page, drawn_wifi))
+    if let Err(error) = draw_frame(&mut screen, last_second)
+        .and_then(|()| draw_page(&mut screen, page, drawn_wifi, &mut drawn_battery))
     {
         println!("Display: initial draw failed: {:?}", error);
         return;
@@ -226,7 +230,7 @@ pub async fn run(pins: DisplayPins) {
 
         let wifi = wifi::snapshot();
         if page != drawn_page {
-            if let Err(error) = draw_page(&mut screen, page, wifi) {
+            if let Err(error) = draw_page(&mut screen, page, wifi, &mut drawn_battery) {
                 println!("Display: page draw failed: {:?}", error);
                 return;
             }
@@ -255,13 +259,18 @@ pub async fn run(pins: DisplayPins) {
                             last_rssi_draw_ms = now_ms;
                             draw_rssi(&mut screen, wifi.rssi)?;
                         }
+                        let current = battery::snapshot();
+                        if current != drawn_battery {
+                            draw_battery(&mut screen, current, Some(drawn_battery))?;
+                            drawn_battery = current;
+                        }
                         Ok(())
                     })
                 }
                 Page::Dashboard => Ok(()),
             };
             if let Err(error) = result {
-                println!("Display: network field update failed: {:?}", error);
+                println!("Display: field update failed: {:?}", error);
                 return;
             }
         }
@@ -305,13 +314,6 @@ fn draw_frame<D: DrawTarget<Color = Rgb565>>(screen: &mut D, seconds: u64) -> Re
     Rectangle::new(Point::zero(), Size::new(320, 60))
         .into_styled(PrimitiveStyle::with_fill(PANEL))
         .draw(screen)?;
-    label(
-        screen,
-        concat!("Firmware v", env!("CARGO_PKG_VERSION")),
-        16,
-        33,
-        MUTED,
-    )?;
     Rectangle::new(Point::new(0, 182), Size::new(320, 36))
         .into_styled(PrimitiveStyle::with_fill(PANEL))
         .draw(screen)?;
@@ -325,17 +327,31 @@ fn draw_page<D: DrawTarget<Color = Rgb565>>(
     screen: &mut D,
     page: Page,
     wifi: Snapshot,
+    drawn_battery: &mut battery::Reading,
 ) -> Result<(), D::Error> {
     let (title, next_label) = match page {
         Page::Dashboard => ("Heating Transmitter", "B: Info"),
         Page::Hardware => (page.name(), "B: Home"),
     };
     draw_fixed_text::<20, _>(screen, title, Point::new(16, 10), TEXT, PANEL)?;
+    let (version, subtitle) = match page {
+        Page::Dashboard => ("", concat!("Firmware v", env!("CARGO_PKG_VERSION"))),
+        Page::Hardware => (
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            "M5Stack Basic Core v2.7  16 MB",
+        ),
+    };
+    draw_fixed_text::<8, _>(screen, version, Point::new(216, 10), MUTED, PANEL)?;
+    draw_fixed_text::<30, _>(screen, subtitle, Point::new(16, 33), MUTED, PANEL)?;
     draw_fixed_text::<7, _>(screen, next_label, Point::new(112, 220), TEXT, BG)?;
 
     match page {
         Page::Dashboard => draw_dashboard(screen, wifi.status),
-        Page::Hardware => draw_hardware(screen, wifi),
+        Page::Hardware => {
+            *drawn_battery = battery::snapshot();
+            draw_hardware(screen, wifi)?;
+            draw_battery(screen, *drawn_battery, None)
+        }
     }
 }
 
@@ -392,27 +408,53 @@ fn draw_hardware<D: DrawTarget<Color = Rgb565>>(
     screen: &mut D,
     wifi: Snapshot,
 ) -> Result<(), D::Error> {
-    for (text, row) in [
-        ("Board: M5Stack Basic Core v2.7", 62),
-        ("ESP32 Xtensa LX6, dual core", 82),
-        ("16 MB flash | esp-hal", 102),
-    ] {
-        draw_fixed_text::<30, _>(screen, text, Point::new(16, row), TEXT, BG)?;
-    }
-
-    // Query the active HAL clock instead of using the board's rated maximum.
+    // Compact the static description into the header and one body row.
     let mhz = cpu_clock().as_hz() / 1_000_000;
-    let mut digits = *b"000 MHz";
-    for (i, divisor) in [100, 10, 1].into_iter().enumerate() {
-        digits[i] = b'0' + ((mhz / divisor) % 10) as u8;
-    }
-    let start = if mhz < 10 { 2 } else { usize::from(mhz < 100) };
-    let speed = str::from_utf8(&digits[start..]).expect("clock digits are ASCII");
-    draw_body_row(screen, "Active CPU", speed, 122, MUTED)?;
+    let mut cpu = String::<30>::new();
+    write!(cpu, "ESP32 LX6 x2 {mhz} MHz | esp-hal").expect("ESP32 clock fits in three digits");
+    draw_fixed_text::<30, _>(screen, &cpu, Point::new(16, 62), TEXT, BG)?;
+    draw_body_label(screen, "Battery level", 82)?;
+    draw_fixed_text::<14, _>(screen, "Battery status", Point::new(16, 102), TEXT, BG)?;
+    draw_fixed_text::<18, _>(screen, "Running on battery", Point::new(16, 122), TEXT, BG)?;
     draw_body_label(screen, "IPv4", IP_AT.y)?;
     draw_body_label(screen, "Wi-Fi signal", RSSI_AT.y)?;
     draw_ip(screen, wifi.ip)?;
     draw_rssi(screen, wifi.rssi)
+}
+
+fn draw_battery<D: DrawTarget<Color = Rgb565>>(
+    screen: &mut D,
+    current: battery::Reading,
+    previous: Option<battery::Reading>,
+) -> Result<(), D::Error> {
+    if previous.is_none_or(|old| old.level != current.level) {
+        draw_fixed_text::<17, _>(
+            screen,
+            current.level_label(),
+            Point::new(146, 82),
+            MUTED,
+            BG,
+        )?;
+    }
+    if previous.is_none_or(|old| old.status != current.status) {
+        draw_fixed_text::<15, _>(
+            screen,
+            current.status.label(),
+            Point::new(166, 102),
+            MUTED,
+            BG,
+        )?;
+    }
+    if previous.is_none_or(|old| old.running_on_battery != current.running_on_battery) {
+        draw_fixed_text::<11, _>(
+            screen,
+            current.source_label(),
+            Point::new(206, 122),
+            MUTED,
+            BG,
+        )?;
+    }
+    Ok(())
 }
 
 fn draw_body_label<D: DrawTarget<Color = Rgb565>>(

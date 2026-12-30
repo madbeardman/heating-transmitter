@@ -10,7 +10,7 @@ use esp_println::println;
 use heapless::String;
 
 use crate::{
-    display,
+    battery, display,
     http_protocol::{self as protocol, Diagnostics, Failure, Heap, Route},
     wifi,
 };
@@ -148,6 +148,7 @@ fn render(out: &mut impl Write, route: Route, stack: Stack<'_>) -> core::fmt::Re
                 wifi::Status::Disconnected => "disconnected",
                 wifi::Status::Reconnecting => "reconnecting",
             },
+            battery::snapshot(),
         ),
         Route::Diagnostics => {
             let heap = esp_alloc::HEAP.stats();

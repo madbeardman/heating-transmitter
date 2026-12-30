@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod battery;
 mod buttons;
 mod display;
 mod http;
@@ -24,10 +25,11 @@ async fn main(spawner: Spawner) {
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION")
     );
-    let (display_pins, timer, radio) = display::DisplayPins::take_from(peripherals);
+    let (display_pins, timer, radio, power_bus) = display::DisplayPins::take_from(peripherals);
     esp_alloc::heap_allocator!(size: 72 * 1024);
     esp_rtos::start(TimerGroup::new(timer).timer0);
     wifi::start(spawner, radio);
+    spawner.spawn(battery::monitor(power_bus).expect("single battery monitor"));
     display::run(display_pins).await;
 }
 

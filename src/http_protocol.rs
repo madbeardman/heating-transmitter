@@ -5,6 +5,12 @@ use core::{
     net::Ipv4Addr,
 };
 
+#[cfg(test)]
+#[path = "battery.rs"]
+mod battery;
+#[cfg(not(test))]
+use crate::battery;
+
 pub const REQUEST_LIMIT: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,14 +142,28 @@ fn token(value: &str) -> bool {
 
 pub const HEALTH: &str = r#"{"status":"ok"}"#;
 
-pub fn status_json(out: &mut impl Write, uptime: u64, wifi: &'static str) -> fmt::Result {
+pub fn status_json(
+    out: &mut impl Write,
+    uptime: u64,
+    wifi: &'static str,
+    battery: battery::Reading,
+) -> fmt::Result {
     // The caller supplies one of the firmware's fixed Wi-Fi state names.
     write!(
         out,
-        "{{\"device_name\":\"{}\",\"firmware_version\":\"{}\",\"uptime_seconds\":{uptime},\"system_status\":\"ready\",\"wifi_status\":\"{wifi}\",\"rf_module_status\":\"not_initialised\"}}",
+        "{{\"device_name\":\"{}\",\"firmware_version\":\"{}\",\"uptime_seconds\":{uptime},\"system_status\":\"ready\",\"wifi_status\":\"{wifi}\",\"rf_module_status\":\"not_initialised\",",
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION")
-    )
+    )?;
+    out.write_str(r#""battery_level_percent":"#)?;
+    number(out, battery.level)?;
+    write!(
+        out,
+        r#","battery_status":"{}","running_on_battery":"#,
+        battery.status.api()
+    )?;
+    number(out, battery.running_on_battery)?;
+    out.write_char('}')
 }
 
 #[derive(Default)]
@@ -270,7 +290,7 @@ mod tests {
     fn serializes_health_and_status() {
         assert_eq!(HEALTH, r#"{"status":"ok"}"#);
         let mut json = String::new();
-        status_json(&mut json, 42, "reconnecting").unwrap();
+        status_json(&mut json, 42, "reconnecting", battery::Reading::default()).unwrap();
         assert_eq!(
             json,
             concat!(
@@ -278,9 +298,55 @@ mod tests {
                 env!("CARGO_PKG_NAME"),
                 r#"","firmware_version":""#,
                 env!("CARGO_PKG_VERSION"),
-                r#"","uptime_seconds":42,"system_status":"ready","wifi_status":"reconnecting","rf_module_status":"not_initialised"}"#
+                r#"","uptime_seconds":42,"system_status":"ready","wifi_status":"reconnecting","rf_module_status":"not_initialised","battery_level_percent":null,"battery_status":"unknown","running_on_battery":null}"#
             )
         );
+    }
+
+    #[test]
+    fn battery_fields_are_typed_and_fit_the_response_buffer() {
+        use battery::Status;
+        for (status, level, source, suffix) in [
+            (
+                Status::FullyCharged,
+                Some(100),
+                Some(false),
+                r#""battery_level_percent":100,"battery_status":"fully_charged","running_on_battery":false}"#,
+            ),
+            (
+                Status::Charging,
+                Some(75),
+                Some(false),
+                r#""battery_level_percent":75,"battery_status":"charging","running_on_battery":false}"#,
+            ),
+            (
+                Status::Discharging,
+                Some(50),
+                Some(true),
+                r#""battery_level_percent":50,"battery_status":"discharging","running_on_battery":true}"#,
+            ),
+            (
+                Status::Unknown,
+                None,
+                None,
+                r#""battery_level_percent":null,"battery_status":"unknown","running_on_battery":null}"#,
+            ),
+        ] {
+            let mut out = String::new();
+            status_json(
+                &mut out,
+                u64::MAX,
+                "not_configured",
+                battery::Reading {
+                    level,
+                    status,
+                    running_on_battery: source,
+                },
+            )
+            .unwrap();
+            assert!(out.ends_with(suffix));
+            assert!(out.len() <= 512);
+        }
     }
 
     #[test]
